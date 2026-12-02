@@ -212,7 +212,7 @@ jobs:
 
       # Install Cross for Linux
       - name: Install Cross for Linux
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        run: cargo install cross --git https://github.com/cross-rs/cross --target-dir "$HOME/.cache/edamame-ci/cross-target"
 
       # Register QEMU binfmt handlers so cross's Docker container can execute the
       # foreign-arch (armhf) post-install scripts during apt install. Only the armhf
