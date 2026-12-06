@@ -1,0 +1,64 @@
+name: install.sh suites
+
+# install.sh is what the documented one-line install runs from the default
+# branch, so a change is live when it is pushed. Its suites need no release,
+# no secret, no root and no network: a pull request that touches install.sh
+# gets their verdict before the change can go live. test_installers.yml runs
+# them again on its schedule, with the checks that need the network.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'install.sh'
+      - 'tests/installer/**'
+      - '.github/workflows/install_sh.yml'
+  pull_request:
+    paths:
+      - 'install.sh'
+      - 'tests/installer/**'
+      - '.github/workflows/install_sh.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Auto cancel previous runs if they were not completed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: install.sh suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax
+        run: sh -n install.sh
+
+      # bash everywhere, dash where the runner has it: install.sh runs under
+      # /bin/sh, which is dash on Debian and Ubuntu.
+      - name: Repository block and call sites
+        run: |
+          set -euo pipefail
+          shells="bash"
+          if command -v dash >/dev/null 2>&1; then
+            shells="bash dash"
+          fi
+          for shell in $shells; do
+            for suite in install_repo_test.sh install_callsite_test.sh install_repo_faults_test.sh install_repo_apt_check_test.sh install_repo_signature_test.sh; do
+              echo "::group::$suite ($shell)"
+              "$shell" "tests/installer/$suite"
+              echo "::endgroup::"
+            done
+          done

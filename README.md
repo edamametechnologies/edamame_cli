@@ -11,10 +11,19 @@ It works with both the EDAMAME Security app and EDAMAME Posture.
 
 > **Raspberry Pi Users**: EDAMAME CLI fully supports Raspberry Pi OS (formerly Raspbian) on all Raspberry Pi models.
 ```bash
-# Add the EDAMAME GPG Key
-wget -O - https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key | sudo gpg --dearmor -o /usr/share/keyrings/edamame.gpg
+# Download the EDAMAME GPG Key and display its fingerprint
+wget -O edamame.key https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
+gpg --show-keys --with-fingerprint edamame.key
+# The fingerprint must be D1C5 8B47 675E 4867 92DA  FBAE 42A2 002B 57F1 A203.
+# Do not continue if it is different.
+
+# Install the key
+gpg --dearmor < edamame.key | sudo tee /usr/share/keyrings/edamame.gpg > /dev/null
 
 # Add the Repository
+# arch=amd64 is for a 64-bit x86 system. Write arch=arm64 on a 64-bit ARM system
+# (a Raspberry Pi running a 64-bit OS), arch=armhf on a 32-bit one, arch=i386 on
+# 32-bit x86. `dpkg --print-architecture` prints the value for your system.
 echo "deb [arch=amd64 signed-by=/usr/share/keyrings/edamame.gpg] https://edamame.s3.eu-west-1.amazonaws.com/repo stable main" | sudo tee /etc/apt/sources.list.d/edamame.list
 
 # Install EDAMAME CLI
@@ -24,16 +33,18 @@ sudo apt install edamame-cli
 
 #### Alpine APK Repository Method
 ```bash
-# Import the public key
-wget -O /tmp/edamame.rsa.pub https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/x86_64/edamame.rsa.pub
-sudo cp /tmp/edamame.rsa.pub /etc/apk/keys/
-
-# Add the repository
-echo "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" | sudo tee -a /etc/apk/repositories
-
-# Install EDAMAME CLI
-sudo apk update
-sudo apk add edamame-cli
+# One command: each step runs only if the one before it succeeded, so a public
+# key whose SHA-256 is not the expected one stops it before the key is installed
+# and before the repository is added. The repository line is added only when
+# /etc/apk/repositories does not hold it yet: running the command again adds
+# nothing.
+wget -O edamame.rsa.pub "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main/$(apk --print-arch)/edamame.rsa.pub" &&
+    echo "32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c  edamame.rsa.pub" | sha256sum -c - &&
+    sudo cp edamame.rsa.pub /etc/apk/keys/ &&
+    { grep -qxF "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" /etc/apk/repositories ||
+        echo "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" | sudo tee -a /etc/apk/repositories; } &&
+    sudo apk update &&
+    sudo apk add edamame-cli
 ```
 
 #### Manual Binary Installation
