@@ -1,9 +1,9 @@
 class EdamameCli < Formula
   desc "EDAMAME CLI interface to EDAMAME Posture service"
   homepage "https://edamame.tech"
-  url "https://github.com/edamametechnologies/edamame_cli/releases/download/v2.3.4/edamame_cli-2.3.4-universal-apple-darwin"
+  url "https://github.com/edamametechnologies/edamame_cli/releases/download/v2.3.5/edamame_cli-2.3.5-universal-apple-darwin"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-  version "2.3.4"
+  version "2.3.5"
   license "Apache-2.0"
 
   def install
