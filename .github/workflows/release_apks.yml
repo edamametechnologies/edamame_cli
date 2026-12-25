@@ -4,17 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       assemble_as_prerelease:
-        description: 'Create the GitHub release as a prerelease, so that releases/latest keeps answering the previous version while this version is assembled; the caller then publishes it (gh release edit <tag> --prerelease=false --latest). release_all.sh passes true once it carries that publish step. Default: the release is the latest as soon as it is created, as before.'
+        description: 'Create the GitHub release as a prerelease (the default since 2.4.0): releases/latest keeps answering the previous version and the stable apk channel is not written; release_all.sh tests the prerelease (Phase 2), then publishes it and moves the channels (Phase 3a, publish_channels.yml). false: the release is the latest as soon as it is created, and this run also writes the stable apk channel, as before 2.4.0 (nothing tests it first: an operator decision).'
         type: boolean
-        default: false
+        default: true
 
 # Auto cancel previous runs if they were not completed.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Write permissions are required to upload the release asset.
-permissions: write-all
+# Read-only by default; the build job asks for the scopes it writes with.
+permissions:
+  contents: read
     
 jobs:
 
@@ -33,23 +34,12 @@ jobs:
             arch: aarch64
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: write      # create the release, move its tag, upload its assets
+      id-token: write      # attest-build-provenance signs through Sigstore
+      attestations: write  # attest-build-provenance stores the attestation
+      actions: read        # the posture action reads this run and its auto-whitelist artifacts
 
-    env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ABUILD_PRIVATE_KEY_B64: ${{ secrets.ABUILD_PRIVATE_KEY_B64 }}
-      ABUILD_PUBLIC_KEY_B64: ${{ secrets.ABUILD_PUBLIC_KEY_B64 }}
 
     steps:
 
@@ -65,6 +55,7 @@ jobs:
           auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}
           auto_remediate: true
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           # cargo fetches the private edamame_core with this token right after the
           # action, and the org IP allow list refuses it until the Hub lists this
@@ -100,9 +91,11 @@ jobs:
       - name: Fetch apk.static (retry + dl-cdn fallback)
         id: apk_static
         shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          ARCH="${{ matrix.arch }}"
+          ARCH="${MATRIX_ARCH}"
           if [[ "$ARCH" == x86* ]]; then
             PIN_SHA=bdd044e0fd6cc388c5e571e1093efa5f35f7767cc5aa338b0a2576a429009a62
           else
@@ -133,7 +126,7 @@ jobs:
 
       # Setup Alpine Linux
       - name: Setup Alpine Linux
-        uses: jirutka/setup-alpine@v1
+        uses: jirutka/setup-alpine@ae3b3ddba35054804fc4a3507b519fa7e8152050 # v1.4.1
         with:
           arch: ${{ matrix.arch }}
           apk-tools-url: ${{ steps.apk_static.outputs.url }}
@@ -153,17 +146,39 @@ jobs:
       # Install Rust
       - name: Install Rust for Alpine
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          # rustup only: the next step installs the toolchain
+          # rust-toolchain.toml pins, so no stable is downloaded first.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           source $HOME/.cargo/env
           rustup --version
         shell: alpine.sh {0}
 
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: alpine.sh {0}
+        run: rustup toolchain install || rustup show active-toolchain
+
       # Configure Git Authentication
       - name: Configure Git Authentication to import private crates
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
         shell: alpine.sh {0}
 
       ############################################################################################
@@ -172,25 +187,58 @@ jobs:
 
       - name: Build application for Linux musl
         run: |
-          rustup target add ${{ matrix.target }}
-          cargo build --release --target ${{ matrix.target }}
+          rustup target add ${MATRIX_TARGET}
+          cargo build --locked --release --target ${MATRIX_TARGET}
         shell: alpine.sh {0}
         env:
           VERGEN_GIT_BRANCH: ${{ github.ref_name }}
           # GTK3 only provides shared libraries - disable static CRT linking for musl
           RUSTFLAGS: "-C target-feature=-crt-static"
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          MATRIX_TARGET: ${{ matrix.target }}
 
       - name: Build application in debug mode for Linux musl
         run: |
-          cargo build --target ${{ matrix.target }}
+          cargo build --locked --target ${MATRIX_TARGET}
         shell: alpine.sh {0}
         env:
           VERGEN_GIT_BRANCH: ${{ github.ref_name }}
           # GTK3 only provides shared libraries - disable static CRT linking for musl
           RUSTFLAGS: "-C target-feature=-crt-static"
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          MATRIX_TARGET: ${{ matrix.target }}
 
       # Package Alpine APK
       - name: Package Alpine APK
+        env:
+          ABUILD_PRIVATE_KEY_B64: ${{ secrets.ABUILD_PRIVATE_KEY_B64 }}
+          ABUILD_PUBLIC_KEY_B64: ${{ secrets.ABUILD_PUBLIC_KEY_B64 }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           apk --wait 300 add --no-cache alpine-sdk sudo
           
@@ -217,13 +265,13 @@ jobs:
           EOF
           
           sed -i "s/VERSION_PLACEHOLDER/$VERSION/g" APKBUILD
-          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
+          if [[ "${MATRIX_ARCH}" == "x86_64" ]]; then
             sed -i "s/ARCH_PLACEHOLDER/x86_64/g" APKBUILD
           else
             sed -i "s/ARCH_PLACEHOLDER/aarch64/g" APKBUILD
           fi
           
-          cp "$WORKSPACE_PATH/target/${{ matrix.target }}/release/edamame_cli" ./edamame_cli
+          cp "$WORKSPACE_PATH/target/${MATRIX_TARGET}/release/edamame_cli" ./edamame_cli
           
           # Setup abuild key
           mkdir -p "$HOME/.abuild"
@@ -248,10 +296,10 @@ jobs:
           
           abuild -F -P /tmp/apk-packages
           
-          mkdir -p "$WORKSPACE_PATH/target/${{ matrix.target }}/apk"
+          mkdir -p "$WORKSPACE_PATH/target/${MATRIX_TARGET}/apk"
           APK_PATH=$(find /tmp/apk-packages -name "edamame-cli-${VERSION}-r1.apk" -type f | head -1)
           if [ -n "$APK_PATH" ]; then
-            cp "$APK_PATH" "$WORKSPACE_PATH/target/${{ matrix.target }}/apk/"
+            cp "$APK_PATH" "$WORKSPACE_PATH/target/${MATRIX_TARGET}/apk/"
           else
             echo "ERROR: Could not find APK file!"
             exit 1
@@ -273,7 +321,7 @@ jobs:
       #   gh attestation verify <file> --repo edamametechnologies/edamame_cli
       - name: Attest build provenance
         if: github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             target/${{ matrix.target }}/release/edamame_cli
@@ -314,9 +362,10 @@ jobs:
       - name: Update the tag if it exists
         if: github.ref == 'refs/heads/main' && steps.get_release.outputs.exists == 'true'
         run: |
-          gh release edit ${{ steps.get_release.outputs.tag }} --repo ${{ github.repository }} --target ${{ github.sha }}
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_release.outputs.tag }}
       
       # With the `assemble_as_prerelease` input the release is created as a
       # prerelease: several workflows assemble one version, and the public
@@ -330,7 +379,7 @@ jobs:
       - name: Create release if it doesn't exist
         if: github.ref == 'refs/heads/main' && steps.get_release.outputs.exists != 'true'
         id: create_release
-        uses: actions/create-release@v1
+        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # v1.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -360,17 +409,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
+          STEPS_GET_RELEASE_OUTPUTS_EXISTS: ${{ steps.get_release.outputs.exists }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.get_release.outputs.version }}"
-          TAG="${{ steps.get_release.outputs.tag }}"
+          VERSION="${STEPS_GET_RELEASE_OUTPUTS_VERSION}"
+          TAG="${STEPS_GET_RELEASE_OUTPUTS_TAG}"
           # The names the three upload steps below give their asset.
-          BINARY_NAME="edamame_cli-${VERSION}-${{ matrix.target }}"
-          DEBUG_NAME="edamame_cli-${VERSION}-${{ matrix.target }}-debug"
-          APK_NAME="edamame-cli-${VERSION}-r1-${{ matrix.arch }}.apk"
+          BINARY_NAME="edamame_cli-${VERSION}-${MATRIX_TARGET}"
+          DEBUG_NAME="edamame_cli-${VERSION}-${MATRIX_TARGET}-debug"
+          APK_NAME="edamame-cli-${VERSION}-r1-${MATRIX_ARCH}.apk"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
-          if [[ "${{ steps.get_release.outputs.exists }}" != "true" ]]; then
+          if [[ "${STEPS_GET_RELEASE_OUTPUTS_EXISTS}" != "true" ]]; then
             echo "Release ${TAG} is new; assets will be uploaded."
             {
               echo "binary_exists=false"
@@ -410,7 +464,7 @@ jobs:
 
       - name: Upload asset to release
         if: github.ref == 'refs/heads/main' && steps.asset_check.outputs.binary_exists != 'true'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.get_release.outputs.exists == 'true' && steps.get_release.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: target/${{ matrix.target }}/release/edamame_cli
@@ -422,7 +476,7 @@ jobs:
 
       - name: Upload debug asset to release
         if: github.ref == 'refs/heads/main' && steps.asset_check.outputs.debug_exists != 'true'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.get_release.outputs.exists == 'true' && steps.get_release.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: target/${{ matrix.target }}/debug/edamame_cli
@@ -434,7 +488,7 @@ jobs:
 
       - name: Upload .apk asset to release
         if: github.ref == 'refs/heads/main' && steps.asset_check.outputs.apk_exists != 'true'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.get_release.outputs.exists == 'true' && steps.get_release.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: target/${{ matrix.target }}/apk/edamame-cli-${{ steps.get_release.outputs.version }}-r1.apk
@@ -444,20 +498,37 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # The stable package channels move here only when this run publishes
+      # the release as it builds it (assemble_as_prerelease false, the
+      # release published): see .github/scripts/stable_channels_gate.sh. A
+      # prerelease (release_all.sh Phase 1, a dispatch's default) moves none:
+      # Phase 3a publishes the verified files (publish_channels.yml).
+      - name: Whether this run moves the stable package channels
+        if: github.ref == 'refs/heads/main'
+        id: channels
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSEMBLE_AS_PRERELEASE: ${{ inputs.assemble_as_prerelease }}
+          TAG: ${{ steps.get_release.outputs.tag }}
+        run: bash .github/scripts/stable_channels_gate.sh "${GITHUB_REPOSITORY}" "$TAG" "$ASSEMBLE_AS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
       # The apk repository must serve the bytes the release carries. When the
       # release already had this .apk (its upload was skipped above), take the
       # published file: the S3 step below publishes it instead of the .apk
       # this run built. Runs on the host (gh is not in the Alpine chroot);
       # $RUNNER_TEMP is under the work directory the chroot mounts.
       - name: Fetch the published .apk from the release
-        if: github.ref == 'refs/heads/main' && steps.asset_check.outputs.apk_exists == 'true'
+        if: github.ref == 'refs/heads/main' && steps.asset_check.outputs.apk_exists == 'true' && steps.channels.outputs.stable == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
+          STEPS_ASSET_CHECK_OUTPUTS_APK_NAME: ${{ steps.asset_check.outputs.apk_name }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.get_release.outputs.tag }}"
-          APK_NAME="${{ steps.asset_check.outputs.apk_name }}"
+          TAG="${STEPS_GET_RELEASE_OUTPUTS_TAG}"
+          APK_NAME="${STEPS_ASSET_CHECK_OUTPUTS_APK_NAME}"
           PUBLISHED_DIR="${RUNNER_TEMP}/published"
           mkdir -p "$PUBLISHED_DIR"
           rm -f "${PUBLISHED_DIR}/${APK_NAME}"
@@ -469,11 +540,17 @@ jobs:
           echo "Fetched the published ${APK_NAME} (sha256 $(sha256sum "${PUBLISHED_DIR}/${APK_NAME}" | awk '{print $1}'))"
 
       - name: Upload .apk file to S3 and update repository index
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.channels.outputs.stable == 'true'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
+          ABUILD_PRIVATE_KEY_B64: ${{ secrets.ABUILD_PRIVATE_KEY_B64 }}
+          ABUILD_PUBLIC_KEY_B64: ${{ secrets.ABUILD_PUBLIC_KEY_B64 }}
+          ASSET_APK_NAME: ${{ steps.asset_check.outputs.apk_name }}
+          ASSET_APK_EXISTS: ${{ steps.asset_check.outputs.apk_exists }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -e
           
@@ -502,14 +579,14 @@ jobs:
           install -Dm644 "${KEY_PATH}.pub" "/etc/apk/keys/edamame.rsa.pub"
           
           REPO_BASE_PATH="repo/alpine/v3.15"
-          REPO_MAIN_PATH="${REPO_BASE_PATH}/main/${{ matrix.arch }}"
+          REPO_MAIN_PATH="${REPO_BASE_PATH}/main/${MATRIX_ARCH}"
           
           # The .apk the apk repository receives is the one the release
           # carries: the file fetched from the release when it was already
           # published there, the one this run built and uploaded otherwise.
-          APK_FILE="target/${{ matrix.target }}/apk/edamame-cli-${VERSION}-r1.apk"
-          if [ "${{ steps.asset_check.outputs.apk_exists }}" = "true" ]; then
-            APK_FILE="${{ runner.temp }}/published/${{ steps.asset_check.outputs.apk_name }}"
+          APK_FILE="target/${MATRIX_TARGET}/apk/edamame-cli-${VERSION}-r1.apk"
+          if [ "${ASSET_APK_EXISTS}" = "true" ]; then
+            APK_FILE="${{ runner.temp }}/published/${ASSET_APK_NAME}"
           fi
           if [ ! -f "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
             echo "ERROR: no .apk to publish at ${APK_FILE}" >&2
@@ -647,7 +724,7 @@ jobs:
           exit_on_vulnerability_findings: true
       - name: Slack alert on failure
         if: failure()
-        uses: slackapi/slack-github-action@v1.26.0
+        uses: slackapi/slack-github-action@70cd7be8e40a46e8b0eced40b0de447bdb42f68e # v1.26.0
         with:
           channel-id: ${{ vars.SLACK_ALERTS_CHANNEL || 'C072J0U9TH7' }}
           slack-message: "${{ steps.job_status_check.outcome == 'success' && '[JOB FAILURE]' || '' }}${{ steps.dump_sessions.outcome == 'failure' && '[POSTURE POST JOB FAILURE]' || '' }} Release workflow ${{ github.workflow }} for ${{ github.repository }} on ${{ runner.os }} (${{ matrix.arch }}) failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

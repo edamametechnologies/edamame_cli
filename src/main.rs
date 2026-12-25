@@ -1,3 +1,6 @@
+// No unsafe code in this crate: keep it that way.
+#![forbid(unsafe_code)]
+
 use crate::CORE_VERSION;
 use clap::{arg, ArgAction, Command};
 use clap_complete::{generate, Generator, Shell};

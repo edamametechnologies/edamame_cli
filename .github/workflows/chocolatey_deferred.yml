@@ -1,9 +1,11 @@
 name: Chocolatey deferred publish
 
 # Chocolatey takes no new version of a package while an earlier one is in
-# moderation. release_others.yml then records its Chocolatey publish as
-# DEFERRED (a warning, its job summary and the chocolatey-deferred artifact
-# edamame_app's release_all.sh reads) instead of failing the release.
+# moderation. publish_channels.yml (release_all.sh Phase 3a), or a manual
+# release_others.yml run that publishes its release itself, then records its
+# Chocolatey publish as DEFERRED (a warning, its job summary and the
+# chocolatey-deferred artifact edamame_app's release_all.sh reads) instead of
+# failing.
 #
 # This workflow retries the push every day for the newest release that
 # carries the Windows binary, while Chocolatey lacks it, and fails (with a
@@ -56,6 +58,7 @@ jobs:
           auto_whitelist_artifact_name: edamame-auto-whitelist-chocolatey-deferred
           auto_remediate: true
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
@@ -73,6 +76,7 @@ jobs:
         shell: pwsh
         env:
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          CHOCOLATEY_PUSH_CLIENT: ${{ vars.CHOCOLATEY_PUSH_CLIENT || 'in-process' }}
           GH_TOKEN: ${{ github.token }}
         run: ./chocolatey/publish.ps1 -Mode Retry -MaxDeferredDays $env:MAX_DEFERRED_DAYS -MarkerDir $env:RUNNER_TEMP
 
@@ -95,7 +99,7 @@ jobs:
     name: Slack alert
     needs: [retry]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

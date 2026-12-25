@@ -12,11 +12,17 @@ on:
     paths:
       - 'install.sh'
       - 'tests/installer/**'
+      - 'tests/release/**'
+      - 'chocolatey/**'
+      - '.github/scripts/**'
       - '.github/workflows/install_sh.yml'
   pull_request:
     paths:
       - 'install.sh'
       - 'tests/installer/**'
+      - 'tests/release/**'
+      - 'chocolatey/**'
+      - '.github/scripts/**'
       - '.github/workflows/install_sh.yml'
   workflow_dispatch:
 
@@ -41,7 +47,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Syntax
         run: sh -n install.sh
@@ -61,4 +69,43 @@ jobs:
               "$shell" "tests/installer/$suite"
               echo "::endgroup::"
             done
+          done
+
+      # PowerShell refuses a whole file that does not parse, every mode of it
+      # (2026-12-19: three publish.ps1 did not load).
+      # Parse every .ps1 here, where pwsh is preinstalled, so a parse error
+      # fails the change instead of a release. tests/release's
+      # ps1_variable_colon_test.sh guards the commonest shape offline.
+      - name: PowerShell parse check
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path . -Recurse -File -Include *.ps1, *.psm1 |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|node_modules|target|build)[\\/]' })
+          $failed = 0
+          foreach ($f in $files) {
+            $tokens = $null
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              foreach ($e in $errs) {
+                Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              }
+              $failed++
+            } else {
+              Write-Host "parsed: $($f.FullName)"
+            }
+          }
+          Write-Host "$($files.Count) PowerShell file(s), $failed that do not parse"
+          if ($failed -gt 0) { exit 1 }
+
+      # The scripts publish_channels.yml and the release workflows run to
+      # write the stable package channels (fake deb-s3, gh, a local tap).
+      - name: Release channel scripts
+        run: |
+          set -euo pipefail
+          for suite in tests/release/*.sh; do
+            echo "::group::$suite"
+            bash "$suite"
+            echo "::endgroup::"
           done

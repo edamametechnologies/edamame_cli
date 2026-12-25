@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "clippy": "clippy 0.1.100 (20ddd01716 2026-11-25)",
+  "note": "Counts of `cargo clippy` warnings per lint (ci/clippy_ratchet.py). Lower a count when you remove warnings: python3 ci/clippy_ratchet.py update <clippy JSON>.",
+  "total": 2,
+  "lints": {
+    "clippy::useless_conversion": 2
+  }
+}

@@ -48,20 +48,6 @@ jobs:
             runs-on: windows-2022
     runs-on: ${{ matrix.runs-on }}
 
-    env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
 
     steps:
 
@@ -117,6 +103,7 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}
           checkout: true
+          persist_credentials: false
           # Runner protection is strict on every lane. GitHub-hosted runners
           # still dump and fail on findings so CI false positives stay tracked.
           packet_capture: true
@@ -139,10 +126,43 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
           
       - name: Configure Git Authentication to import private crates
+        # The job's git settings live in a file under $RUNNER_TEMP: this
+        # runner keeps its disk between jobs.
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
-          git config --global user.email "dev@edamame.tech"
-          git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          set -euo pipefail
+          umask 077
+          cfg="$RUNNER_TEMP/edamame-gitconfig"
+          # Forward slashes: the path goes into a command git runs (Windows too).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          rm -f "$cfg" "$tok"
+          # git reads the token through a credential helper, from a file only this
+          # account can read.
+          printf '%s' "$DEV_GITHUB_TOKEN" > "$tok"
+          # github.com rewritten to itself, for fetches and for pushes (pushInsteadOf
+          # is a table of its own), read before the account's own settings: of two
+          # equal rewrites git takes the first it reads.
+          git config --file "$cfg" url."https://github.com/".insteadOf "https://github.com/"
+          git config --file "$cfg" url."https://github.com/".pushInsteadOf "https://github.com/"
+          # The account's own settings (safe.directory, core.longpaths, ...).
+          # shellcheck disable=SC2088  # git expands the ~ of include.path itself
+          git config --file "$cfg" include.path '~/.gitconfig'
+          # After the include: an empty helper drops every helper read so far (the
+          # system's osxkeychain or manager, the account's own); then this job's, for
+          # github.com only.
+          git config --file "$cfg" credential.https://github.com.helper ''
+          git config --file "$cfg" --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # After the include, so the account's own identity does not replace this one.
+          git config --file "$cfg" user.email "dev@edamame.tech"
+          git config --file "$cfg" user.name "EDAMAME Dev"
+          echo "GIT_CONFIG_GLOBAL=$cfg" >> "$GITHUB_ENV"
+          # cargo fetches through the git CLI, which reads this config and its helper
+          # (its built-in libgit2 reads only ~/.gitconfig).
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       # vm-runner-linux is a self-hosted Azure VM that does not ship with
       # Rust globally on PATH for the runner user. dtolnay/rust-toolchain
@@ -151,7 +171,17 @@ jobs:
       # but this step is also cheap on those (becomes a no-op after the
       # first run because cargo is already on PATH).
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Install additional packages w/ apt for linux
         if: matrix.os == 'ubuntu'
@@ -221,7 +251,7 @@ jobs:
 
       - name: Setup .NET 8.0 for Windows
         if: matrix.os == 'windows'
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@55ec9447dda3d1cf6bd587150f3262f30ee10815 # v3.4.2
         with:
           dotnet-version: 8.0.x
 
@@ -253,10 +283,8 @@ jobs:
           }
           protoc --version
           if ($LASTEXITCODE -ne 0) { throw "protoc --version failed (exit $LASTEXITCODE)" }
-          # Only install AzureSignTool if not already installed
-          if (-not (dotnet tool list --global | Select-String -Pattern "AzureSignTool")) {
-            dotnet tool install --global AzureSignTool
-          }
+          # AzureSignTool at the version azure_sign.ps1 pins (installed or replaced)
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" -Install
 
       - name: Configure Windows clang-cl toolchain
         if: matrix.os == 'windows'
@@ -283,6 +311,7 @@ jobs:
       - name: Add Defender exclusions for build temp paths
         if: matrix.os == 'windows'
         shell: pwsh
+        # soft: diagnostic, best-effort Defender exclusion; the build step it protects fails on its own
         continue-on-error: true
         run: |
           # Mitigate Defender real-time-scan race on prost-build's
@@ -314,6 +343,20 @@ jobs:
           }
 
       - name: Build application
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           # Windows cargo builds intermittently hit a file-locking
@@ -336,22 +379,22 @@ jobs:
           # Cached object files from earlier attempts survive between
           # retries so each retry only recompiles what was missing.
           if [[ "$RUNNER_OS" != "Windows" ]]; then
-            cargo build --release
+            cargo build --locked --release
             exit 0
           fi
           set +e
-          cargo build --release
+          cargo build --locked --release
           rc=$?
           if (( rc != 0 )); then
             echo "cargo build failed (attempt 1/3, rc=$rc) - retrying with --jobs 1"
             sleep 5
-            cargo build --release --jobs 1
+            cargo build --locked --release --jobs 1
             rc=$?
           fi
           if (( rc != 0 )); then
             echo "cargo build failed (attempt 2/3, rc=$rc) - retrying with --jobs 1 + codegen-units=1"
             sleep 5
-            RUSTFLAGS="-C codegen-units=1" cargo build --release --jobs 1
+            RUSTFLAGS="-C codegen-units=1" cargo build --locked --release --jobs 1
             rc=$?
           fi
           set -e
@@ -363,6 +406,15 @@ jobs:
       - name: Signing for macOS
         if: matrix.os == 'macos'
         shell: bash
+        env:
+          APPLE_DEVELOPMENT_CER: ${{ secrets.APPLE_DEVELOPMENT_CER }}
+          APPLE_DEVELOPMENT_KEY: ${{ secrets.APPLE_DEVELOPMENT_KEY }}
+          APPLE_DEVELOPER_ID_INSTALLER_CER: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }}
+          APPLE_DEVELOPER_ID_INSTALLER_KEY: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }}
+          APPLE_DEVELOPER_ID_APPLICATION_CER: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }}
+          APPLE_DEVELOPER_ID_APPLICATION_KEY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
           # The decoded keys, certificates, .p12 bundles and App Store Connect key
           # only feed the keychain and the notarytool profile: owner-only, and
@@ -372,30 +424,30 @@ jobs:
           umask 077
           trap 'rm -f certificate_*.cer certificate_*.key certificate_*.p12 appstore_connect_api_key.p8' EXIT
           # Create certificate files from secrets base64
-          echo ${{ secrets.APPLE_DEVELOPMENT_CER }} | base64 --decode > certificate_dev.cer
-          echo ${{ secrets.APPLE_DEVELOPMENT_KEY }} | base64 --decode > certificate_dev.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }} | base64 --decode > certificate_installer.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }} | base64 --decode > certificate_installer.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }} | base64 --decode > certificate_application.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }} | base64 --decode > certificate_application.key
+          echo "${APPLE_DEVELOPMENT_CER}" | base64 --decode > certificate_dev.cer
+          echo "${APPLE_DEVELOPMENT_KEY}" | base64 --decode > certificate_dev.key
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_CER}" | base64 --decode > certificate_installer.cer
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_KEY}" | base64 --decode > certificate_installer.key
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_CER}" | base64 --decode > certificate_application.cer
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_KEY}" | base64 --decode > certificate_application.key
           
           # Create p12 file
-          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_dev.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_installer.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_application.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin env:APPLE_P12_PASSWORD -out certificate_dev.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin env:APPLE_P12_PASSWORD -out certificate_installer.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin env:APPLE_P12_PASSWORD -out certificate_application.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
         
           # Configure Keychain
-          security create-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
+          security create-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "$KEYCHAIN_PATH"
           
           # Import certificates on Keychain
-          security import certificate_dev.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_installer.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_application.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security import certificate_dev.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import certificate_installer.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import certificate_application.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
 
           # Verify Keychain
-          security list-keychain -d user -s $KEYCHAIN_PATH
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
 
           # Sign + hardened runtime
           ./macos/sign.sh $BINARY_PATH
@@ -403,10 +455,33 @@ jobs:
       - name: Signing for Windows
         if: matrix.os == 'windows'
         # We can't use bash here, as the AzureSignTool is a .NET tool
-        run: AzureSignTool sign -kvt ${{ secrets.AZURE_SIGN_TENANT_ID }} -kvu ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }} -kvi ${{ secrets.AZURE_SIGN_CLIENT_ID }} -kvs ${{ secrets.AZURE_SIGN_CLIENT_SECRET }} -kvc ${{ secrets.AZURE_SIGN_CERT_NAME }} -tr http://timestamp.digicert.com -v ./target/release/edamame_cli.exe
+        shell: pwsh
+        env:
+          AZURE_SIGN_TENANT_ID: ${{ secrets.AZURE_SIGN_TENANT_ID }}
+          AZURE_SIGN_KEY_VAULT_URI: ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }}
+          AZURE_SIGN_CLIENT_ID: ${{ secrets.AZURE_SIGN_CLIENT_ID }}
+          AZURE_SIGN_CLIENT_SECRET: ${{ secrets.AZURE_SIGN_CLIENT_SECRET }}
+          AZURE_SIGN_CERT_NAME: ${{ secrets.AZURE_SIGN_CERT_NAME }}
+          AZURE_SIGN_AUTH: ${{ vars.AZURE_SIGN_AUTH || 'access-token' }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" ./target/release/edamame_cli.exe
 
       - name: Run tests
         id: tests
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           # Same Windows file-locking race as the "Build application"
@@ -424,13 +499,13 @@ jobs:
           if (( rc != 0 )); then
             echo "make test failed (attempt 1/3, rc=$rc) - retrying with --jobs 1"
             sleep 5
-            cargo test --jobs 1 -- --nocapture
+            cargo test --locked --jobs 1 -- --nocapture
             rc=$?
           fi
           if (( rc != 0 )); then
             echo "make test failed (attempt 2/3, rc=$rc) - retrying with --jobs 1 + codegen-units=1"
             sleep 5
-            RUSTFLAGS="-C codegen-units=1" cargo test --jobs 1 -- --nocapture
+            RUSTFLAGS="-C codegen-units=1" cargo test --locked --jobs 1 -- --nocapture
             rc=$?
           fi
           set -e
@@ -438,6 +513,7 @@ jobs:
             echo "make test failed after 3 attempts (rc=$rc)"
             exit "$rc"
           fi
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Settle vulnerability detector before gate
@@ -494,11 +570,58 @@ jobs:
           echo "Forcing job to fail because tests did not succeed."
           exit 1
 
+      - name: Remove the git credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/edamame-gitconfig" "$RUNNER_TEMP/edamame-git-token"
+          # Remove the github.com rewrites with a user part from the account's
+          # global config. Read and written with shell builtins.
+          g="$HOME/.gitconfig"
+          # A link (a dotfiles checkout) is followed to the file it names: the
+          # rename below replaces that file, and the link stays.
+          n=0
+          while [ -L "$g" ] && [ "$n" -lt 20 ]; do
+            l=$(readlink "$g")
+            case $l in /*) g=$l ;; *) g=$(dirname "$g")/$l ;; esac
+            n=$((n + 1))
+          done
+          if [ -f "$g" ] && grep -q '^\[url "https://[^@/"]*@github\.com/"\]' "$g"; then
+            # The new content goes to a file of this run's own, renamed over
+            # ~/.gitconfig in one step: a cleanup running at the same time (another
+            # runner of this account) never reads or leaves a half-written file.
+            t=$(mktemp "$g.XXXXXX")
+            # A write that fails never reaches the rename (bash 3.2 goes on after a
+            # failed redirection): the file stays as it was, and the step fails. The
+            # loop runs in a subshell: what bash 3.2 still holds of a line it could not
+            # write ends with it, and never reaches the job's log.
+            if ! (
+              skip=0
+              while IFS= read -r line || [ -n "$line" ]; do
+                case ${line%$'\r'} in
+                  '[url "https://'*'@github.com/"]') skip=1; continue ;;
+                  '['*) skip=0 ;;
+                esac
+                [ "$skip" = 1 ] || printf '%s\n' "$line" || exit 1
+              done
+            ) < "$g" > "$t"; then
+              rm -f "$t"
+              echo "::error::could not write the new copy of ~/.gitconfig"
+              exit 1
+            fi
+            # mktemp made the file 0600: once written, it takes the mode of the file
+            # it replaces, a read-only one included (GNU stat, git-bash's included,
+            # else BSD stat).
+            m=$(stat -L -c %a "$g" 2>/dev/null || stat -L -f %Lp "$g" 2>/dev/null) || m=
+            case $m in [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) chmod "$m" "$t" ;; esac
+            mv -f "$t" "$g"
+          fi
+
   notify:
     name: Slack alert
     needs: [test]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

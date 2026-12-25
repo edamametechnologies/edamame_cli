@@ -39,10 +39,21 @@ packs it and pushes it as -ChocoVersion.
     moderation (a key or ownership problem), a moderation probe that could not
     read the page, or a Windows binary that is not published.
 
+-Mode Promote (publish_channels.yml, dispatched by edamame_app's
+release_all.sh Phase 3a once the release is verified and published, 2.4.0):
+-ExpectedSha256 is the sha256 of the Windows binary as Phase 2 verified it
+(verified_release_assets.sh checked it against the release's SHA256SUMS).
+When the feed has a version of the package for -Version (approved or in
+moderation, not rejected), nothing is pushed: result current, so a re-run
+changes nothing. Otherwise it publishes as -Mode Publish does, and refuses a
+download whose sha256 is not -ExpectedSha256. Release workflows assembling a
+prerelease push nothing to Chocolatey: a version reaches the feed only from
+here, once published.
+
 -Mode Retry (chocolatey_deferred.yml, daily): takes the newest edamame_cli
 release that carries the Windows binary. When Chocolatey has no package for
-it, publishes it as above (not while a release_others.yml run is in
-progress). Fails when the push fails, and when Chocolatey has been missing a
+it, publishes it as above (not while a release_others.yml or
+publish_channels.yml run is in progress). Fails when the push fails, and when Chocolatey has been missing a
 release for more than -MaxDeferredDays, counted from the publication of the
 oldest release it is missing.
 
@@ -51,10 +62,13 @@ own package).
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('Publish', 'Retry')]
+  [ValidateSet('Publish', 'Promote', 'Retry')]
   [string] $Mode = 'Publish',
-  # Publish: the release version (X.Y.Z, tag vX.Y.Z).
+  # Publish, Promote: the release version (X.Y.Z, tag vX.Y.Z).
   [string] $Version,
+  # Promote (optional with Publish): the sha256 the downloaded Windows
+  # binary must have.
+  [string] $ExpectedSha256,
   # Publish: the Chocolatey version to push first (X.Y.Z or X.Y.Z.N).
   [string] $ChocoVersion,
   # Publish: push -ChocoVersion as-is and tolerate a 409.
@@ -67,6 +81,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Invoke-ChocolateyPush: the push, in process.
+. (Join-Path $PSScriptRoot 'push.ps1')
+
 # --------------------------------------------------------------------------
 # The package
 # --------------------------------------------------------------------------
@@ -75,6 +92,7 @@ $Nuspec = 'chocolatey/edamame-cli.nuspec'
 $InstallScript = 'chocolatey/tools/chocolateyInstall.ps1'
 $ReleaseRepo = 'edamametechnologies/edamame_cli'
 $ReleaseWorkflow = 'release_others.yml'
+$PromoteWorkflow = 'publish_channels.yml'
 $RetryWorkflow = 'chocolatey_deferred.yml'
 $PackagePage = "https://community.chocolatey.org/packages/$PackageId"
 
@@ -110,6 +128,10 @@ function Set-PackageContent([string] $v) {
   }
   $sha = (Get-FileHash -Algorithm SHA256 $name).Hash.ToLower()
   Write-Host "SHA256: $sha"
+  if ($ExpectedSha256 -and $sha -ne $ExpectedSha256.ToLower()) {
+    Write-Host "ERROR: $name downloaded from $url is $sha, not the $ExpectedSha256 the release was verified with: not publishing it."
+    exit 1
+  }
   # Pin the URL to the BASE version, and match EITHER quote style.
   #
   # The template ships `$url64 = "...v$packageVersion/...-$packageVersion-..."`
@@ -275,8 +297,9 @@ function Publish-Package([string] $base, [string] $cv, [bool] $force) {
     }
 
     Write-Host "Pushing to Chocolatey ${cv}..."
-    $pushOut = choco push "$PackageId.$cv.nupkg" -s https://push.chocolatey.org/ -k $env:CHOCOLATEY_API_KEY --verbose 2>&1 | Out-String
-    $pushRc = $LASTEXITCODE
+    $push = Invoke-ChocolateyPush -Package "$PackageId.$cv.nupkg"
+    $pushOut = $push.Text
+    $pushRc = $push.Rc
     Write-Host $pushOut
     if ($pushRc -eq 0) {
       Write-Host "Chocolatey package $cv published (checksum $script:PackageSha)."
@@ -313,11 +336,15 @@ function Publish-Package([string] $base, [string] $cv, [bool] $force) {
         exit $pushRc
       }
       Write-Host "Chocolatey refused $cv while a version is in moderation: $(@($blockers | ForEach-Object { "$($_.Version) ($($_.Status))" }) -join ', ')"
+      if (-not $RetryWorkflow) {
+        Write-Host "ERROR: no workflow retries a deferred push of ${PackageId}: run $PromoteWorkflow again for v$base once the version in moderation is approved or rejected ($PackagePage)."
+        exit 1
+      }
       Write-Deferral $base $cv $blockers
       return 'deferred'
     }
 
-    Write-Host "ERROR: choco push failed with exit code $pushRc"
+    Write-Host "ERROR: the push to Chocolatey failed (exit code $pushRc)"
     exit $pushRc
   }
   Write-Host "ERROR: exhausted revision suffixes without publishing a package matching the current asset."
@@ -328,6 +355,27 @@ function Publish-Package([string] $base, [string] $cv, [bool] $force) {
 function Invoke-Publish {
   if (-not $Version -or -not $ChocoVersion) { throw '-Version and -ChocoVersion are required with -Mode Publish' }
   $result = Publish-Package $Version $ChocoVersion ([bool]$Force)
+  Set-StepOutput 'result' $result
+  if ($result -eq 'published') {
+    Set-StepOutput 'choco_version' $script:PublishedVersion
+  }
+  exit 0
+}
+
+function Invoke-Promote {
+  if (-not $Version -or -not $ExpectedSha256) { throw '-Version and -ExpectedSha256 are required with -Mode Promote' }
+  if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "-ExpectedSha256 is not a sha256: $ExpectedSha256" }
+  $feed = Get-ChocoFeed
+  if (@($feed.Versions).Count -eq 0) { throw "could not read the version history of $PackagePage" }
+  $onFeed = @($feed.Versions | Where-Object { $_.Status -notmatch '^Rejected\b' -and (Get-BaseVersion $_.Version) -eq [version]$Version })
+  if ($onFeed.Count -gt 0) {
+    $states = ($onFeed | ForEach-Object { "$($_.Version) ($($_.Status))" }) -join ', '
+    Write-Host "Chocolatey has $PackageId for v${Version}: $states. Nothing pushed."
+    Add-StepSummary @("## Chocolatey: already on the feed", "", "``$PackageId`` for v$Version is on the feed: $states.")
+    Set-StepOutput 'result' 'current'
+    exit 0
+  }
+  $result = Publish-Package $Version $Version $false
   Set-StepOutput 'result' $result
   if ($result -eq 'published') {
     Set-StepOutput 'choco_version' $script:PublishedVersion
@@ -381,10 +429,14 @@ function Invoke-Retry {
   Write-Host "Chocolatey lacks $PackageId for v$($target.Version) (newest on the feed: $newestOnFeed); missing releases since $([DateTimeOffset]::FromUnixTimeSeconds($since).ToString('yyyy-MM-dd HH:mm')) UTC, $ageDays days."
 
   $result = 'skipped'
-  $running = gh run list --repo $env:GITHUB_REPOSITORY --workflow $ReleaseWorkflow --limit 20 --json status --jq '[.[] | select(.status != "completed")] | length'
-  if ($LASTEXITCODE -ne 0) { throw "listing the $ReleaseWorkflow runs failed" }
-  if ([int]$running -gt 0) {
-    Write-Host "::notice::A $ReleaseWorkflow run is in progress: it publishes to Chocolatey itself; no push from here."
+  $running = 0
+  foreach ($wf in @($ReleaseWorkflow, $PromoteWorkflow)) {
+    $n = gh run list --repo $env:GITHUB_REPOSITORY --workflow $wf --limit 20 --json status --jq '[.[] | select(.status != "completed")] | length'
+    if ($LASTEXITCODE -ne 0) { throw "listing the $wf runs failed" }
+    $running += [int]$n
+  }
+  if ($running -gt 0) {
+    Write-Host "::notice::A $ReleaseWorkflow or $PromoteWorkflow run is in progress: it publishes to Chocolatey itself; no push from here."
   } else {
     $result = Publish-Package $target.Version $target.Version $false
   }
@@ -403,4 +455,8 @@ function Invoke-Retry {
   exit 0
 }
 
-if ($Mode -eq 'Publish') { Invoke-Publish } else { Invoke-Retry }
+switch ($Mode) {
+  'Publish' { Invoke-Publish }
+  'Promote' { Invoke-Promote }
+  default { Invoke-Retry }
+}

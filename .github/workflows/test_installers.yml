@@ -1,5 +1,10 @@
 name: Test CLI Installers
 
+# release_context and the version under test in the run's title, in this
+# order: release_all.sh finds the run it dispatched by them (a run dispatched
+# by someone else meanwhile has another).
+run-name: ${{ github.workflow }}${{ github.event_name == 'workflow_dispatch' && format(' [release_context={0} version={1}]', inputs.release_context, inputs.version) || '' }}
+
 on:
   schedule:
     # Run every 6 hours
@@ -27,7 +32,11 @@ on:
           GitHub release jobs download that release's assets by tag and the
           package jobs install that version, without resolving
           releases/latest: a release can then be tested before it is the
-          latest one, while it is still a prerelease.
+          latest one, while it is still a prerelease. The APT and APK
+          repositories receive a version only once it is published
+          (publish_channels.yml, release_all.sh Phase 3a): until then those
+          jobs install the release's own .deb / .apk, checked against its
+          SHA256SUMS, over the configured repository.
         type: string
         default: latest
 
@@ -36,9 +45,12 @@ on:
 permissions:
   contents: read
 
-# Auto cancel previous runs if they were not completed.
+# Auto cancel previous runs if they were not completed, within one trigger
+# and one version: the 6-hourly schedule never cancels a dispatch
+# (release_all.sh Phase 2), a dispatch never cancels the schedule, and a
+# dispatch of another version never cancels this one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.version) || '' }}
   cancel-in-progress: true
 
 env:
@@ -62,7 +74,9 @@ jobs:
       matrix:
         runner: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Syntax
         shell: bash
         run: sh -n install.sh
@@ -92,7 +106,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The block between the two marker lines of install.sh is the same text
       # in the edamame_posture installer. A difference fails this job on the
       # schedule, which is how it is reported; in a release run
@@ -361,11 +377,35 @@ jobs:
           # A requested version is installed as such (the release workflow
           # names the package <version>-1); otherwise whatever the repository
           # serves.
-          if [[ "${{ steps.version.outputs.requested }}" == "true" ]]; then
-            run_apt install -y "edamame-cli=${{ steps.version.outputs.version }}-1"
+          if [[ "${STEPS_VERSION_OUTPUTS_REQUESTED}" == "true" ]]; then
+            VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
+            if apt-cache show "edamame-cli=${VERSION}-1" >/dev/null 2>&1; then
+              run_apt install -y --allow-downgrades "edamame-cli=${VERSION}-1"
+            else
+              # Not in the repository yet (a release Phase 2 tests before
+              # its publication): the release's own .deb, checked against
+              # the release's SHA256SUMS, installed over the repository.
+              DEB="edamame-cli_${VERSION}-1_$(dpkg --print-architecture).deb"
+              DIR="$(mktemp -d)"
+              chmod 755 "$DIR"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$DIR/$DEB" "${REPO_BASE}/releases/download/v${VERSION}/${DEB}"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$DIR/SHA256SUMS" "${REPO_BASE}/releases/download/v${VERSION}/SHA256SUMS"
+              WANT=$(awk -v n="$DEB" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$DIR/SHA256SUMS")
+              GOT=$(sha256sum "$DIR/$DEB" | awk '{print $1}')
+              if [[ -z "$WANT" || "$GOT" != "$WANT" ]]; then
+                echo "::error::${DEB} is ${GOT}, the SHA256SUMS of v${VERSION} lists '${WANT}'"
+                exit 1
+              fi
+              chmod 644 "$DIR/$DEB"
+              echo "Installing ${DEB} of release v${VERSION} (sha256 ${GOT}): apt stable gets it at the publication"
+              run_apt install -y --allow-downgrades "$DIR/$DEB"
+            fi
           else
             run_apt install -y edamame-cli
           fi
+        env:
+          STEPS_VERSION_OUTPUTS_REQUESTED: ${{ steps.version.outputs.requested }}
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
 
       - name: Verify binary is available
         id: verify
@@ -373,18 +413,21 @@ jobs:
           set -euo pipefail
           command -v edamame_cli
           INSTALLED_VERSION=$(edamame_cli --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          EXPECTED_VERSION="${{ steps.version.outputs.version }}"
+          EXPECTED_VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
           echo "Installed: ${INSTALLED_VERSION:-unknown}, Expected: ${EXPECTED_VERSION}"
           if [[ -n "$INSTALLED_VERSION" && -n "$EXPECTED_VERSION" && "$INSTALLED_VERSION" != "$EXPECTED_VERSION" ]]; then
             # A requested version that is not the one installed fails the
             # job: the test would report on another release.
-            if [[ "${{ steps.version.outputs.requested }}" == "true" ]]; then
+            if [[ "${STEPS_VERSION_OUTPUTS_REQUESTED}" == "true" ]]; then
               echo "::error::Version mismatch (installed=${INSTALLED_VERSION} requested=${EXPECTED_VERSION})"
               exit 1
             fi
             echo "WARNING: Version mismatch (installed=${INSTALLED_VERSION} expected=${EXPECTED_VERSION})"
           fi
           edamame_cli --help | head -n 20
+        env:
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
+          STEPS_VERSION_OUTPUTS_REQUESTED: ${{ steps.version.outputs.requested }}
 
       - name: Fail job if tests failed
         if: ${{ always() && (steps.install.outcome != 'success' || steps.verify.outcome != 'success') }}
@@ -426,13 +469,37 @@ jobs:
           PACKAGE="edamame-cli"
           case "$REQUESTED" in
             latest) ;;
-            ""|*[!0-9.]*|.*|*.|*..*)
+            ""|*[!0-9.]*|.*|*.|*..*|*.*.*.*)
               echo "::error::version must be latest, X.Y.Z or vX.Y.Z, got '${REQUESTED_VERSION}'"
               exit 1 ;;
-            *) PACKAGE="edamame-cli=${REQUESTED}-r1" ;;
+            *.*.*) PACKAGE="edamame-cli=${REQUESTED}-r1" ;;
+            *)
+              echo "::error::version must be latest, X.Y.Z or vX.Y.Z, got '${REQUESTED_VERSION}'"
+              exit 1 ;;
           esac
           echo "Installing ${PACKAGE}"
-          apk --wait 300 add --no-cache "$PACKAGE" || { echo "apk install failed"; exit 1; }
+          if ! apk --wait 300 add --no-cache "$PACKAGE"; then
+            if [ "$PACKAGE" = "edamame-cli" ]; then
+              echo "apk install failed"
+              exit 1
+            fi
+            # Not in the repository yet (a release Phase 2 tests before its
+            # publication): the release's own .apk, checked against the
+            # release's SHA256SUMS; apk checks its signature against the
+            # repository key installed above.
+            APK="edamame-cli-${REQUESTED}-r1-$(apk --print-arch).apk"
+            DIR="$(mktemp -d)"
+            wget -q -O "$DIR/$APK" "${REPO_BASE}/releases/download/v${REQUESTED}/${APK}"
+            wget -q -O "$DIR/SHA256SUMS" "${REPO_BASE}/releases/download/v${REQUESTED}/SHA256SUMS"
+            WANT=$(awk -v n="$APK" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$DIR/SHA256SUMS")
+            GOT=$(sha256sum "$DIR/$APK" | awk '{print $1}')
+            if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
+              echo "::error::${APK} is ${GOT}, the SHA256SUMS of v${REQUESTED} lists '${WANT}'"
+              exit 1
+            fi
+            echo "Installing ${APK} of release v${REQUESTED} (sha256 ${GOT}): the repository gets it at the publication"
+            apk --wait 300 add --no-cache "$DIR/$APK" || { echo "apk install of ${REQUESTED} failed"; exit 1; }
+          fi
 
       - name: Verify binary is available
         id: verify
@@ -651,10 +718,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.rel.outputs.version }}"
-          ASSET="${{ matrix.asset }}"
+          VERSION="${STEPS_REL_OUTPUTS_VERSION}"
+          ASSET="${MATRIX_ASSET}"
           ASSET="${ASSET/VERSION/$VERSION}"
-          URL="https://github.com/edamametechnologies/edamame_cli/releases/download/${{ steps.rel.outputs.tag }}/$ASSET"
+          URL="https://github.com/edamametechnologies/edamame_cli/releases/download/${STEPS_REL_OUTPUTS_TAG}/$ASSET"
           echo "Downloading $URL"
           # -f so a 404 is an error rather than a saved error page.
           curl -fsSL -o "$ASSET" "$URL"
@@ -664,18 +731,25 @@ jobs:
           chmod +x "$ASSET" || true
           ./"$ASSET" --version || ./"$ASSET" --help | head -n 5
           echo "OK: $ASSET is present and executable"
+        env:
+          STEPS_REL_OUTPUTS_VERSION: ${{ steps.rel.outputs.version }}
+          STEPS_REL_OUTPUTS_TAG: ${{ steps.rel.outputs.tag }}
+          MATRIX_ASSET: ${{ matrix.asset }}
 
       - name: Fail job if tests failed
         if: ${{ always() && steps.verify.outcome != 'success' }}
+        env:
+          MATRIX_RUNNER: ${{ matrix.runner }}
+        shell: bash
         run: |
-          echo "Release asset test for ${{ matrix.runner }} did not succeed"
+          echo "Release asset test for ${MATRIX_RUNNER} did not succeed"
           exit 1
 
   notify:
     name: Slack alert
     needs: [install-sh-repo, install-sh-published, linux-apt, linux-apk, macos-brew, windows-choco, github-release]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "note": "Findings per file and code (ci/lint_ratchet.py). Lower them with: python3 ci/lint_ratchet.py update",
+  "severity": "warning",
+  "shellcheck_version": "0.11.0",
+  "actionlint_version": "1.7.12",
+  "shellcheck_total": 42,
+  "shellcheck": {
+    "completions/edamame_cli.bash": {
+      "SC2207": 30
+    },
+    "install.sh": {
+      "SC3043": 12
+    }
+  },
+  "actionlint_total": 8,
+  "actionlint": {
+    ".github/workflows/release_others.yml": {
+      "shellcheck:SC1064": 1,
+      "shellcheck:SC1065": 1,
+      "shellcheck:SC1072": 1,
+      "shellcheck:SC1073": 1
+    },
+    ".github/workflows/test_all.yml": {
+      "shellcheck:SC1064": 1,
+      "shellcheck:SC1065": 1,
+      "shellcheck:SC1072": 1,
+      "shellcheck:SC1073": 1
+    }
+  }
+}
