@@ -1799,7 +1799,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#2ab3ed2d2a8b7c234b04b298a6b551cfc8c1331b"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#e554cc7e78cd1d8ad1ac292b048cd0a5a0fab48b"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1886,7 +1886,7 @@ dependencies = [
 [[package]]
 name = "edamame_foundation"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#ded7469383819a1bb273606277a29f63f2909d3f"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#e65da6f543e210b1819a852aed3fe4bdefa9db46"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b149d2a80524fdd0b60d02b05994838eb65b8983"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b7ca6d4092ac501f5ce6368f68b7d000d8655d"
 dependencies = [
  "anyhow",
  "arc-swap",
