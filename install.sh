@@ -83,6 +83,34 @@ fetch_latest_version_from_redirect() {
     esac
 }
 
+# wget with the GitHub token. GNU Wget 1.x reads the header from a startup file
+# (WGETRC: owner-only, removed after the request). WGETRC replaces the user's
+# own startup file for that request, so the user's settings (a proxy, a CA) are
+# copied into it first; the user's file is only read. The subshell's traps
+# remove the file however the request ends (an interrupt too) and leave the
+# script's own traps alone. Another wget (BusyBox on Alpine, wget2) takes the
+# header as an option.
+wget_with_github_token() {
+    if wget --version 2>/dev/null | grep -q '^GNU Wget 1\.'; then
+        (
+            _wgetrc=""
+            trap '[ -z "$_wgetrc" ] || rm -f "$_wgetrc"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            _wgetrc=$(mktemp "${TMPDIR:-/tmp}/edamame-wgetrc.XXXXXX") || exit 1
+            _own_wgetrc="${WGETRC:-${HOME:-}/.wgetrc}"
+            if [ -f "$_own_wgetrc" ] && [ -r "$_own_wgetrc" ]; then
+                cat "$_own_wgetrc" > "$_wgetrc"
+                echo >> "$_wgetrc"
+            fi
+            printf 'header = Authorization: token %s\n' "$GITHUB_TOKEN" >> "$_wgetrc"
+            WGETRC="$_wgetrc" wget "$@"
+        )
+        return
+    fi
+    wget --header="Authorization: token $GITHUB_TOKEN" "$@"
+}
+
 fetch_latest_version_from_api() {
     local owner_repo="$1"
     local api_url="https://api.github.com/repos/${owner_repo}/releases/latest"
@@ -90,12 +118,14 @@ fetch_latest_version_from_api() {
     if command -v curl >/dev/null 2>&1; then
         json=$(curl --connect-timeout 10 --max-time 30 -fsSL "$api_url" 2>/dev/null) || json=""
         if [ -z "$json" ] && [ -n "$GITHUB_TOKEN" ]; then
-            json=$(curl --connect-timeout 10 --max-time 30 -fsSL -H "Authorization: token $GITHUB_TOKEN" "$api_url" 2>/dev/null) || json=""
+            # The header from stdin (--config -).
+            json=$(printf 'header = "Authorization: token %s"\n' "$GITHUB_TOKEN" \
+                | curl --config - --connect-timeout 10 --max-time 30 -fsSL "$api_url" 2>/dev/null) || json=""
         fi
     elif command -v wget >/dev/null 2>&1; then
         json=$(wget --timeout=30 -q -O - "$api_url" 2>/dev/null) || json=""
         if [ -z "$json" ] && [ -n "$GITHUB_TOKEN" ]; then
-            json=$(wget --timeout=30 -q -O - --header="Authorization: token $GITHUB_TOKEN" "$api_url" 2>/dev/null) || json=""
+            json=$(wget_with_github_token --timeout=30 -q -O - "$api_url" 2>/dev/null) || json=""
         fi
     fi
     echo "$json" | grep -m1 '"tag_name"' | sed -E 's/.*"v?([^"]+)".*/\1/' | sed 's/^v//'
