@@ -379,7 +379,9 @@ jobs:
           # serves.
           if [[ "${STEPS_VERSION_OUTPUTS_REQUESTED}" == "true" ]]; then
             VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
-            if apt-cache show "edamame-cli=${VERSION}-1" >/dev/null 2>&1; then
+            # `apt-cache show pkg=version` exits 0 for a version no repository
+            # has, once the package has another one: read the listed versions.
+            if apt-cache madison edamame-cli | awk -F'|' -v want="${VERSION}-1" '{ gsub(/[[:space:]]/, "", $2) } $2 == want { found = 1 } END { exit !found }'; then
               run_apt install -y --allow-downgrades "edamame-cli=${VERSION}-1"
             else
               # Not in the repository yet (a release Phase 2 tests before
