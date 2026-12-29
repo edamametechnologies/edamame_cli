@@ -1,9 +1,9 @@
 class EdamameCli < Formula
   desc "EDAMAME CLI interface to EDAMAME Posture service"
   homepage "https://edamame.tech"
-  url "https://github.com/edamametechnologies/edamame_cli/releases/download/v2.4.0/edamame_cli-2.4.0-universal-apple-darwin"
+  url "https://github.com/edamametechnologies/edamame_cli/releases/download/v2.4.1/edamame_cli-2.4.1-universal-apple-darwin"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-  version "2.4.0"
+  version "2.4.1"
   # The source code of EDAMAME CLI is licensed under the Apache License 2.0. The
   # distributed binaries also contain the EDAMAME core, which is distributed
   # under EDAMAME's terms: https://www.edamame.tech/terms-of-service/terms-of-service
