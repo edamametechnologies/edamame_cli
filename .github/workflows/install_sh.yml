@@ -16,6 +16,11 @@ on:
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_sh.yml'
+      - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_debs.yml'
+      - 'ci/rehearsal_common.sh'
+      - 'ci/s3_stand_in.py'
+      - 'ci/workflow_step.py'
   pull_request:
     paths:
       - 'install.sh'
@@ -24,6 +29,11 @@ on:
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_sh.yml'
+      - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_debs.yml'
+      - 'ci/rehearsal_common.sh'
+      - 'ci/s3_stand_in.py'
+      - 'ci/workflow_step.py'
   workflow_dispatch:
 
 permissions:
@@ -105,6 +115,38 @@ jobs:
         run: |
           set -euo pipefail
           for suite in tests/release/*.sh; do
+            echo "::group::$suite"
+            bash "$suite"
+            echo "::endgroup::"
+          done
+
+  # The publishing scripts and steps with the real aws, deb-s3 and gpg, against
+  # a local S3 that answers as the real one does (ci/s3_stand_in.py): no
+  # secret, and nothing is published. On the image and with the deb-s3 of the
+  # jobs that publish.
+  rehearsal:
+    name: Publishing rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install deb-s3
+        run: sudo gem install deb-s3 -v 26.1.0 --no-document
+
+      - name: Unit tests of the local S3 and of the step runner
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s ci -p 'test_s3_stand_in.py'
+          python3 -m unittest discover -s ci -p 'test_workflow_step.py'
+
+      - name: Rehearse
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suite in tests/release/rehearsal/*.sh; do
             echo "::group::$suite"
             bash "$suite"
             echo "::endgroup::"

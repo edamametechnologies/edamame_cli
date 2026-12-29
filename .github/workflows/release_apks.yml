@@ -113,9 +113,9 @@ jobs:
           else
             echo "gitlab unreachable; falling back to dl-cdn apk-tools-static"
             BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/${ARCH}"
-            PKG=$(curl -fsSL --max-time 60 "$BASE/" | grep -oE 'apk-tools-static-[0-9.]+-r[0-9]+\.apk' | sort -V | tail -1)
+            PKG=$(curl -fsSL --retry 5 --retry-delay 5 --max-time 60 "$BASE/" | grep -oE 'apk-tools-static-[0-9.]+-r[0-9]+\.apk' | sort -V | tail -1)
             [[ -n "$PKG" ]] || { echo "no apk-tools-static package found on dl-cdn for $ARCH"; exit 1; }
-            curl -fsSL --max-time 180 -o "$RUNNER_TEMP/apk-tools-static.apk" "$BASE/$PKG"
+            curl -fsSL --retry 5 --retry-delay 5 --max-time 180 -o "$RUNNER_TEMP/apk-tools-static.apk" "$BASE/$PKG"
             ( cd "$RUNNER_TEMP" && (tar -xzf apk-tools-static.apk sbin/apk.static 2>/dev/null || true) )
             [[ -s "$RUNNER_TEMP/sbin/apk.static" ]] || { echo "failed to extract sbin/apk.static from $PKG"; exit 1; }
             mv "$RUNNER_TEMP/sbin/apk.static" "$OUT"
@@ -134,9 +134,12 @@ jobs:
       # Install dependencies with apk (no libpcap needed - CLI is RPC client only)
       - name: Install dependencies with apk
         run: |
+          # bash and python3: the third-party notices
           apk --wait 300 add --no-cache \
             build-base \
             protobuf-dev \
+            bash \
+            python3 \
             git \
             curl \
             pkgconf \
@@ -148,7 +151,7 @@ jobs:
         run: |
           # rustup only: the next step installs the toolchain
           # rust-toolchain.toml pins, so no stable is downloaded first.
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           source $HOME/.cargo/env
           rustup --version
         shell: alpine.sh {0}
@@ -181,6 +184,20 @@ jobs:
           echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
         shell: alpine.sh {0}
 
+      # The third-party notices and the SBOM of the binary this job builds,
+      # from the same lock file, target and features. Before the build: a
+      # component without a licence text stops the job in seconds. The binary
+      # is dynamic (-crt-static below): musl and libgcc are the system's.
+      - name: Third-party notices and SBOM
+        shell: alpine.sh {0}
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version =' ./Cargo.toml | awk '{print $3}' | tr -d '"')
+          bash .github/scripts/third_party_notices.sh generate edamame_cli "$VERSION" "$MATRIX_TARGET" \
+            --product "EDAMAME CLI" --target "$MATRIX_TARGET" --without musl --without llvm-libunwind
+
       ############################################################################################
       # Build
       ############################################################################################
@@ -195,7 +212,6 @@ jobs:
           # GTK3 only provides shared libraries - disable static CRT linking for musl
           RUSTFLAGS: "-C target-feature=-crt-static"
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -218,7 +234,6 @@ jobs:
           # GTK3 only provides shared libraries - disable static CRT linking for musl
           RUSTFLAGS: "-C target-feature=-crt-static"
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -256,11 +271,12 @@ jobs:
           pkgdesc="EDAMAME CLI - Command line interface for EDAMAME Posture"
           url="https://github.com/edamametechnologies/edamame_cli"
           arch="ARCH_PLACEHOLDER"
-          license="Proprietary"
+          license="Apache-2.0 AND LicenseRef-EDAMAME"
           options="!check"
           
           package() {
               install -Dm755 "$startdir/edamame_cli" "$pkgdir/usr/bin/edamame_cli"
+              install -Dm644 "$startdir/third-party-notices.txt" "$pkgdir/usr/share/licenses/$pkgname/third-party-notices.txt"
           }
           EOF
           
@@ -272,6 +288,7 @@ jobs:
           fi
           
           cp "$WORKSPACE_PATH/target/${MATRIX_TARGET}/release/edamame_cli" ./edamame_cli
+          cp "$WORKSPACE_PATH/target/notices/third-party-notices.txt" ./third-party-notices.txt
           
           # Setup abuild key
           mkdir -p "$HOME/.abuild"
@@ -327,6 +344,7 @@ jobs:
             target/${{ matrix.target }}/release/edamame_cli
             target/${{ matrix.target }}/debug/edamame_cli
             target/${{ matrix.target }}/apk/edamame-cli-*-r1.apk
+            target/notices/release/*
 
       - name: Check for existing release
         if: github.ref == 'refs/heads/main'
@@ -512,6 +530,16 @@ jobs:
           ASSEMBLE_AS_PRERELEASE: ${{ inputs.assemble_as_prerelease }}
           TAG: ${{ steps.get_release.outputs.tag }}
         run: bash .github/scripts/stable_channels_gate.sh "${GITHUB_REPOSITORY}" "$TAG" "$ASSEMBLE_AS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      # On the host: gh is not in the Alpine chroot. The debug binary has the
+      # same components as the release binary.
+      - name: Upload the third-party notices and the SBOM to the release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_release.outputs.tag }}
+        run: bash .github/scripts/third_party_notices.sh upload "$GITHUB_REPOSITORY" "$TAG"
 
       # The apk repository must serve the bytes the release carries. When the
       # release already had this .apk (its upload was skipped above), take the

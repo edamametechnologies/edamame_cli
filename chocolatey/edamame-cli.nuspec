@@ -13,8 +13,10 @@
     <bugTrackerUrl>https://github.com/edamametechnologies/edamame_cli/issues</bugTrackerUrl>
     <tags>edamame security posture cli</tags>
     <summary>EDAMAME CLI interface to EDAMAME Posture service</summary>
-    <description>Interface to EDAMAME core services and posture assessment.</description>
-    <licenseUrl>https://github.com/edamametechnologies/edamame_cli/blob/main/LICENSE</licenseUrl>
+    <description>Interface to EDAMAME core services and posture assessment.
+
+The source code of EDAMAME CLI is licensed under the Apache License 2.0. The distributed binaries also contain the EDAMAME core, which is distributed under EDAMAME's terms: https://www.edamame.tech/terms-of-service/terms-of-service</description>
+    <licenseUrl>https://github.com/edamametechnologies/edamame_cli/blob/main/README.md#license</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <releaseNotes>https://github.com/edamametechnologies/edamame_cli/releases</releaseNotes>
   </metadata>

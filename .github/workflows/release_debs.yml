@@ -235,6 +235,23 @@ jobs:
         if: matrix.target == 'armv7-unknown-linux-gnueabihf'
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
+      # The third-party notices and the SBOM of the binary this job builds,
+      # from the same lock file, target and features. Before the build: a
+      # component without a licence text stops the job in seconds. Runs on the
+      # host for every target (cargo resolves the graph, nothing is compiled).
+      - name: Third-party notices and SBOM
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version =' ./Cargo.toml | awk '{print $3}' | tr -d '"')
+          bash .github/scripts/third_party_notices.sh generate edamame_cli "$VERSION" "$MATRIX_TARGET" \
+            --product "EDAMAME CLI" --target "$MATRIX_TARGET" \
+            --deb-copyright target/notices/copyright --deb-license-file debian/license.txt \
+            --deb-license-name "Apache-2.0 and LicenseRef-EDAMAME" \
+            --deb-source https://github.com/edamametechnologies/edamame_cli
+
       ############################################################################################
       # Build
       ############################################################################################
@@ -243,7 +260,6 @@ jobs:
       - name: Build application for Linux
         env:
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -288,7 +304,12 @@ jobs:
           echo "Installing cargo-deb..."
           cargo install cargo-deb --version 3.8.0 --locked
           echo "Packaging .deb with cargo deb..."
-          cargo deb --no-build --target "${MATRIX_TARGET}"
+          variant=()
+          if [[ "${MATRIX_TARGET}" == "aarch64-unknown-linux-gnu" ]]; then
+            variant=(--variant arm64)
+          fi
+          cargo deb --no-build --target "${MATRIX_TARGET}" "${variant[@]}"
+          bash .github/scripts/deb_depends_check.sh "target/${MATRIX_TARGET}/debian"/*.deb
 
       ############################################################################################
       # Release
@@ -304,6 +325,7 @@ jobs:
           subject-path: |
             target/${{ matrix.target }}/release/edamame_cli
             target/${{ matrix.target }}/debian/edamame-cli_*.deb
+            target/notices/release/*
 
       # Main only
       - name: Check for existing release
@@ -455,6 +477,14 @@ jobs:
           overwrite: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload the third-party notices and the SBOM to the release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_release.outputs.tag }}
+        run: bash .github/scripts/third_party_notices.sh upload "$GITHUB_REPOSITORY" "$TAG"
 
       # Main only, like every other release step: on another branch the
       # release lookup is skipped and this step had no release to upload to.

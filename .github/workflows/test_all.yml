@@ -345,7 +345,6 @@ jobs:
       - name: Build application
         env:
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -470,7 +469,6 @@ jobs:
         id: tests
         env:
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -543,7 +541,7 @@ jobs:
           done
           if ! command -v edamame_cli >/dev/null 2>&1; then
             echo "Installing edamame_cli on demand..."
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sudo -E sh -s -- || {
                 echo "edamame_cli install failed; skipping vuln-history clear"
