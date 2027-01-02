@@ -273,12 +273,22 @@ jobs:
           arch="ARCH_PLACEHOLDER"
           license="Apache-2.0 AND LicenseRef-EDAMAME"
           options="!check"
+          install="$pkgname.post-install $pkgname.post-upgrade"
           
           package() {
               install -Dm755 "$startdir/edamame_cli" "$pkgdir/usr/bin/edamame_cli"
               install -Dm644 "$startdir/third-party-notices.txt" "$pkgdir/usr/share/licenses/$pkgname/third-party-notices.txt"
+              install -Dm644 "$startdir/repository_keys.sh" "$pkgdir/usr/share/edamame_cli/repository_keys.sh"
           }
           EOF
+          
+          # The signing keys of the package repositories on this host.
+          cat > edamame-cli.post-install << 'EOF'
+          #!/bin/sh
+          sh /usr/share/edamame_cli/repository_keys.sh || true
+          exit 0
+          EOF
+          cp edamame-cli.post-install edamame-cli.post-upgrade
           
           sed -i "s/VERSION_PLACEHOLDER/$VERSION/g" APKBUILD
           if [[ "${MATRIX_ARCH}" == "x86_64" ]]; then
@@ -289,6 +299,7 @@ jobs:
           
           cp "$WORKSPACE_PATH/target/${MATRIX_TARGET}/release/edamame_cli" ./edamame_cli
           cp "$WORKSPACE_PATH/target/notices/third-party-notices.txt" ./third-party-notices.txt
+          bash "$WORKSPACE_PATH/.github/scripts/repository_keys_file.sh" "$PWD/repository_keys.sh"
           
           # Setup abuild key
           mkdir -p "$HOME/.abuild"
@@ -298,6 +309,14 @@ jobs:
             chmod 600 "$KEY_PATH"
             echo "$ABUILD_PUBLIC_KEY_B64" | base64 -d > "${KEY_PATH}.pub"
           else
+            # A throwaway key only builds. On main the publish step would sign
+            # the repository index with it and replace the published
+            # edamame.rsa.pub, so every installed system would refuse the
+            # repository: a missing key fails the release instead.
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              echo "ERROR: ABUILD_PRIVATE_KEY_B64 / ABUILD_PUBLIC_KEY_B64 are not available to this repository; refusing to publish APKs signed with a throwaway key"
+              exit 1
+            fi
             abuild-keygen -a -i -n
             NEW_KEY=$(find "$HOME/.abuild" -name "*.rsa" ! -name "edamame.rsa" -type f | head -1)
             if [ -n "$NEW_KEY" ]; then

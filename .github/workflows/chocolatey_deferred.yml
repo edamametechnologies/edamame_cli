@@ -91,7 +91,10 @@ jobs:
         uses: edamametechnologies/edamame_posture_action@v1
         with:
           dump_sessions_log: true
-          promote_exceptions: ${{ vars.EDAMAME_AUTO_WHITELIST_PROMOTE_EXCEPTIONS }}
+          # Always promoted, whatever the repository variable says: this pool
+          # settled, so it would enforce, and about half of the runs before
+          # that was decided had reached an endpoint outside it.
+          promote_exceptions: true
           dump_vulnerability_findings: true
           exit_on_vulnerability_findings: true
 

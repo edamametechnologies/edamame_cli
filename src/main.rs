@@ -77,6 +77,11 @@ fn print_completions<G: Generator>(gen: G, cmd: &mut Command) {
     generate(gen, cmd, cmd.get_name().to_string(), &mut io::stdout());
 }
 
+/// What this program sends about itself, and how to turn it off. The core reads
+/// the variable (`core_report_opt_outs`); it makes no crash report for this
+/// program.
+const REPORTS_HELP: &str = "edamame_cli sends EDAMAME usage statistics and no crash reports.\nEDAMAME_USAGE_STATISTICS=off in the environment turns the usage statistics off.";
+
 pub fn build_cli() -> Command {
     // Turn it into a &'static str by leaking it
     let core_version_runtime: String = CORE_VERSION.to_string();
@@ -86,6 +91,7 @@ pub fn build_cli() -> Command {
         .version(core_version_static)
         .author("EDAMAME Technologies")
         .about("CLI RPC interface to edamame_core")
+        .after_help(REPORTS_HELP)
         .subcommand(
             Command::new("completion")
                 .about("Generate shell completion scripts")
@@ -587,7 +593,11 @@ fn handle_rpc(method: String, json_args_array: String, pretty: bool, verbose: bo
         }
         Err(e) => {
             eprintln!(">>>> Error calling RPC method: {:?}", e);
-            print_method_help_from_core(&method_name_for_help);
+            // A refusal says what to do: the help on the method's arguments
+            // would only hide it.
+            if !edamame_core::core_caller_account::is_refusal(&e) {
+                print_method_help_from_core(&method_name_for_help);
+            }
             return ERROR_CODE_SERVER_ERROR;
         }
     }
@@ -814,6 +824,15 @@ mod tests {
     use serde_json::json;
 
     // --- clap parsing: every subcommand (CI-4) ---
+
+    /// The help says how to turn the usage statistics off, with the name the
+    /// core reads.
+    #[test]
+    fn the_help_names_the_variable_the_core_reads() {
+        let help = build_cli().render_help().to_string();
+        let name = edamame_core::core_report_opt_outs::USAGE_STATISTICS_ENV;
+        assert!(help.contains(&format!("{name}=off")), "{help}");
+    }
 
     #[test]
     fn cli_parses_every_subcommand() {

@@ -68,20 +68,24 @@ sed -e "s|^EDAMAME_APT_KEYRING=.*|EDAMAME_APT_KEYRING=\"$KEYRING\"|" \
     -e "s|^EDAMAME_APK_KEY=.*|EDAMAME_APK_KEY=\"$APK_KEY\"|" \
     -e "s|^EDAMAME_APK_REPOSITORIES=.*|EDAMAME_APK_REPOSITORIES=\"$APK_REPOSITORIES\"|" \
     -e "s|^PACKAGED_BIN=.*|PACKAGED_BIN=\"$WORK/pkg_bin/edamame_cli\"|" \
+    -e "s|^MUSL_LIBGCC=.*|MUSL_LIBGCC=\"$ROOT/usr/lib/libgcc_s.so.1\"|" \
     -e "s|/etc/os-release|$OS_RELEASE|g" "$INSTALL_SH" > "$COPY"
 # How many lines differ between two files of the same length (the output of
 # `diff` is not the same in every implementation).
 changed_lines() {
     awk 'NR == FNR { a[FNR] = $0; n = FNR; next } a[FNR] != $0 { c++ } END { if (FNR != n) c = -1; print c + 0 }' "$1" "$2"
 }
-assert_eq "the copy under test differs from install.sh by its seven paths only" "$(changed_lines "$INSTALL_SH" "$COPY")" "7"
+assert_eq "the copy under test differs from install.sh by its eight paths only" "$(changed_lines "$INSTALL_SH" "$COPY")" "8"
 
 # Stand-ins. The package managers log their calls. `apt-get update`
 # restricted to one list, the question the installer asks apt about a list
 # it wrote, answers with APT_CHECK_RC; every other refresh answers with
 # PKG_UPDATE_RC; an install puts a program on PATH unless PKG_INSTALL_FAILS
 # is set. apk says the architecture is x86_64, or APK_ARCH. curl serves the
-# release binary and nothing else.
+# release binary (the text of BINARY_TEXT) and what its release publishes
+# about it: SUMS is "good" (the default), "none" (HTTP 404), "unlisted" or
+# "garbage"; GITHUB_DIGEST is "none" (the default), "good" or "wrong". With
+# TAMPER set the binary is another one than the release's.
 MOCK_BIN="$WORK/mock_bin"
 PKG_BIN="$WORK/pkg_bin"
 CALL_LOG="$WORK/calls"
@@ -105,8 +109,8 @@ case "$*" in
     "update -o Dir::Etc::sourcelist="*) exit "${APT_CHECK_RC:-0}" ;;
     update*) exit "${PKG_UPDATE_RC:-0}" ;;
 esac
-case "$1" in
-    install | add)
+case " $* " in
+    *" install "* | *" add "*)
         if [ -n "${PKG_INSTALL_FAILS:-}" ]; then exit 1; fi
         printf '#!/bin/sh\necho packaged\n' > "$PKG_BIN/edamame_cli"
         chmod +x "$PKG_BIN/edamame_cli"
@@ -116,8 +120,46 @@ exit 0
 STAND_IN
     } > "$MOCK_BIN/$_tool"
 done
-# shellcheck disable=SC2016
-printf '#!/bin/sh\nprintf "curl %%s\\n" "$*" >> "$CALL_LOG"\nurl=""\nout=""\nwhile [ $# -gt 0 ]; do\n    case "$1" in\n        -o) out="$2"; shift ;;\n        http*) url="$1" ;;\n    esac\n    shift\ndone\ncase "$url" in\n    */releases/download/*) printf "#!/bin/sh\\necho binary\\n" > "$out"; exit 0 ;;\nesac\nexit 1\n' > "$MOCK_BIN/curl"
+cat > "$MOCK_BIN/curl" <<'STAND_IN'
+#!/bin/sh
+printf 'curl %s\n' "$*" >> "$CALL_LOG"
+url=""
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        http*) url="$1" ;;
+    esac
+    shift
+done
+binary() { printf '#!/bin/sh\necho %s\n' "${BINARY_TEXT:-binary}"; }
+sum() { binary | sha256sum | cut -d' ' -f1; }
+name="edamame_cli-9.9.9-x86_64-unknown-linux-${LIBC:-gnu}"
+case "$url" in
+    */releases/download/v9.9.9/SHA256SUMS)
+        case "${SUMS:-good}" in
+            good) printf '%s  another-file\n%s  %s\n' "$(printf x | sha256sum | cut -d' ' -f1)" "$(sum)" "$name" > "$out" ;;
+            unlisted) printf '%s  another-file\n' "$(sum)" > "$out" ;;
+            garbage) printf '<html>%s</html>\n' "$name" > "$out" ;;
+            *) exit 22 ;;
+        esac
+        exit 0
+        ;;
+    https://api.github.com/repos/edamametechnologies/edamame_cli/releases/tags/v9.9.9)
+        case "${GITHUB_DIGEST:-none}" in
+            good) printf '{"tag_name": "v9.9.9", "assets": [{"name": "%s", "digest": "sha256:%s"}]}\n' "$name" "$(sum)" > "$out" ;;
+            wrong) printf '{"assets": [{"name": "%s", "digest": "sha256:%064d"}]}\n' "$name" 0 > "$out" ;;
+            *) exit 22 ;;
+        esac
+        exit 0
+        ;;
+    */releases/download/v9.9.9/"$name")
+        if [ -n "${TAMPER:-}" ]; then printf '#!/bin/sh\necho tampered\n' > "$out"; else binary > "$out"; fi
+        exit 0
+        ;;
+esac
+exit 1
+STAND_IN
 # shellcheck disable=SC2016
 printf '#!/bin/sh\nprintf "wget %%s\\n" "$*" >> "$CALL_LOG"\nexit 1\n' > "$MOCK_BIN/wget"
 # shellcheck disable=SC2016
@@ -134,6 +176,11 @@ reset_case() {
     printf 'https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n' > "$APK_REPOSITORIES"
     : > "$CALL_LOG"
     unset PKG_INSTALL_FAILS PKG_UPDATE_RC APT_CHECK_RC APK_ARCH
+    unset SUMS GITHUB_DIGEST TAMPER BINARY_TEXT LIBC
+    if [ "$1" = "alpine" ]; then
+        LIBC="musl"
+        export LIBC
+    fi
 }
 # Run the installer copy with <arguments>.
 run_installer() {
@@ -141,7 +188,7 @@ run_installer() {
     RC=$?
 }
 pkg_calls() { grep -E '^(apt-get|apk) ' "$CALL_LOG" | tr '\n' ';'; }
-binary_downloads() { grep -c 'releases/download' "$CALL_LOG"; }
+binary_downloads() { grep -c 'releases/download/.*/edamame_cli-' "$CALL_LOG"; }
 warn_count() { grep -c 'WARN' "$OUT"; }
 OUR_ENTRY="deb [arch=amd64 signed-by=$KEYRING] https://edamame.s3.eu-west-1.amazonaws.com/repo stable main"
 APK_URL="https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main"
@@ -154,7 +201,7 @@ reset_case ubuntu
 # shellcheck disable=SC2086 # arguments
 run_installer $BINARY_ARGS
 assert_eq "apt, fresh host: status" "$RC" "0"
-assert_eq "apt, fresh host: apt is asked about the new list, the package lists are refreshed, then the package is installed" "$(pkg_calls)" "${APT_CHECK_CALL}apt-get update -qq;apt-get install -y edamame-cli;"
+assert_eq "apt, fresh host: apt is asked about the new list, the package lists are refreshed, then the package is installed" "$(pkg_calls)" "${APT_CHECK_CALL}apt-get update -qq;apt-get -o DPkg::Lock::Timeout=300 install -y edamame-cli;"
 assert_eq "apt, fresh host: the list" "$(cat "$LIST" 2>/dev/null)" "$OUR_ENTRY"
 assert_eq "apt, fresh host: no binary is downloaded" "$(binary_downloads)" "0"
 assert_eq "apt, fresh host: no warning" "$(warn_count)" "0"
@@ -189,7 +236,7 @@ reset_case ubuntu
 printf 'Types: deb\nURIs: https://edamame.s3.eu-west-1.amazonaws.com/repo\nSuites: stable\nComponents: main\nSigned-By: %s\n' "$ROOT/etc/apt/keyrings/edamame.gpg" > "$ROOT/etc/apt/sources.list.d/edamame.sources"
 # shellcheck disable=SC2086
 run_installer $BINARY_ARGS
-assert_eq "apt, repository in another file: APT is used" "$RC:$(pkg_calls)" "0:apt-get update -qq;apt-get install -y edamame-cli;"
+assert_eq "apt, repository in another file: APT is used" "$RC:$(pkg_calls)" "0:apt-get update -qq;apt-get -o DPkg::Lock::Timeout=300 install -y edamame-cli;"
 assert_absent "apt, repository in another file: no second entry" "$LIST"
 assert_absent "apt, repository in another file: no keyring written" "$KEYRING"
 
@@ -221,7 +268,7 @@ export EDAMAME_INSTALL_SH_LIB
 # shellcheck disable=SC2086
 run_installer $BINARY_ARGS
 unset EDAMAME_INSTALL_SH_LIB
-assert_eq "apt, EDAMAME_INSTALL_SH_LIB=1 in the environment: the installer installs" "$RC:$(pkg_calls)" "0:${APT_CHECK_CALL}apt-get update -qq;apt-get install -y edamame-cli;"
+assert_eq "apt, EDAMAME_INSTALL_SH_LIB=1 in the environment: the installer installs" "$RC:$(pkg_calls)" "0:${APT_CHECK_CALL}apt-get update -qq;apt-get -o DPkg::Lock::Timeout=300 install -y edamame-cli;"
 
 # apt refuses the list this run wrote (the repository is signed by a key this
 # copy of the installer does not carry): the list and the keyring of this run
@@ -246,7 +293,7 @@ PKG_UPDATE_RC=100
 export PKG_UPDATE_RC
 # shellcheck disable=SC2086
 run_installer $BINARY_ARGS
-assert_eq "apt, the refresh fails: the installer goes on to the package, one warning" "$RC:$(pkg_calls):$(warn_count)" "0:${APT_CHECK_CALL}apt-get update -qq;apt-get install -y edamame-cli;:1"
+assert_eq "apt, the refresh fails: the installer goes on to the package, one warning" "$RC:$(pkg_calls):$(warn_count)" "0:${APT_CHECK_CALL}apt-get update -qq;apt-get -o DPkg::Lock::Timeout=300 install -y edamame-cli;:1"
 assert_eq "apt, the refresh fails: no binary is downloaded" "$(binary_downloads)" "0"
 reset_case ubuntu
 PKG_UPDATE_RC=100
@@ -327,6 +374,8 @@ for _id in ubuntu alpine; do
         "$RC:$(warn_count):$(grep 'WARN' "$OUT" | sed 's/^.*WARN[^ ]* //')" "0:1:$EARLIER_WARNING"
     assert_eq "$_id, an earlier binary first on PATH: it stays, beside the package's program, and nothing is downloaded" \
         "$("$INSTALL_DIR/edamame_cli" 2>/dev/null):$("$PKG_BIN/edamame_cli" 2>/dev/null):$(binary_downloads)" "earlier:packaged:0"
+    assert_eq "$_id, an earlier binary first on PATH: the installer names the package's program and starts that one only" \
+        "$(grep -c -F "edamame_cli installed: $PKG_BIN/edamame_cli" "$OUT"):$(grep -c -x 'packaged' "$OUT"):$(grep -c -x 'earlier' "$OUT")" "1:1:0"
     reset_case "$_id"
     earlier_binary
     RUN_PATH="$MOCK_BIN:$PKG_BIN:$INSTALL_DIR:$PATH"
@@ -362,6 +411,118 @@ run_installer $BINARY_ARGS
 assert_eq "an earlier binary first on PATH, the package install fails: the binary replaces it, nothing about another copy" \
     "$RC:$("$INSTALL_DIR/edamame_cli" 2>/dev/null):$(grep -c 'Another edamame_cli' "$OUT")" "0:binary:0"
 RUN_PATH="$RUN_PATH_WAS"
+
+# A binary is installed only when it is the one its release publishes. What
+# decides is the release's SHA256SUMS, and the digest GitHub keeps when that
+# file is not there or does not name the binary.
+installed_binary() { "$INSTALL_DIR/edamame_cli" 2>/dev/null || echo nothing; }
+no_file_left() { find "$WORK/tmp" -type f | wc -l | tr -d ' '; }
+for _case in "good:none:0:binary" "none:good:0:binary" "unlisted:good:0:binary" "garbage:good:0:binary" \
+    "none:none:1:nothing" "unlisted:none:1:nothing" "garbage:none:1:nothing" "none:wrong:1:nothing"; do
+    reset_case ubuntu
+    rm -rf "$WORK/tmp"
+    mkdir -p "$WORK/tmp"
+    SUMS="${_case%%:*}"
+    _rest="${_case#*:}"
+    GITHUB_DIGEST="${_rest%%:*}"
+    export SUMS GITHUB_DIGEST
+    # shellcheck disable=SC2086
+    TMPDIR="$WORK/tmp" run_installer --force-binary $BINARY_ARGS
+    assert_eq "SHA256SUMS $SUMS, GitHub's digest $GITHUB_DIGEST: status, what is installed, no file left" \
+        "$RC:$(installed_binary):$(no_file_left)" "${_rest#*:}:0"
+done
+assert_eq "a digest that is not the file's: the message names both" "$(grep -c 'Checksum verification failed for edamame_cli-9.9.9-x86_64-unknown-linux-gnu' "$OUT")" "1"
+reset_case ubuntu
+earlier_binary
+TAMPER=1
+export TAMPER
+RUN_PATH="$MOCK_BIN:$INSTALL_DIR:$PKG_BIN:$PATH"
+# shellcheck disable=SC2086
+run_installer --force-binary $BINARY_ARGS
+assert_eq "a download that is not the release's: stops, and the binary of an earlier run stays, not started" \
+    "$RC:$(installed_binary):$(grep -c -x 'earlier' "$OUT"):$(grep -c 'ERROR.*Checksum verification failed' "$OUT")" "1:earlier:0:1"
+RUN_PATH="$RUN_PATH_WAS"
+
+# The musl build is linked to the musl library and to libgcc.
+MUSL_TEXT="needs /lib/ld-musl-x86_64.so.1"
+reset_case alpine
+BINARY_TEXT="$MUSL_TEXT"
+export BINARY_TEXT
+# shellcheck disable=SC2086
+run_installer --force-binary $BINARY_ARGS
+assert_eq "Alpine, the binary, no libgcc: libgcc is added first" "$RC:$(pkg_calls):$(installed_binary)" "0:apk add --no-cache libgcc;:$MUSL_TEXT"
+reset_case alpine
+BINARY_TEXT="$MUSL_TEXT"
+PKG_INSTALL_FAILS=1
+export BINARY_TEXT PKG_INSTALL_FAILS
+# shellcheck disable=SC2086
+run_installer --force-binary $BINARY_ARGS
+assert_eq "Alpine, the binary, libgcc cannot be added: stops, nothing is installed" "$RC:$(installed_binary)" "1:nothing"
+reset_case alpine
+mkdir -p "$ROOT/usr/lib"
+: > "$ROOT/usr/lib/libgcc_s.so.1"
+BINARY_TEXT="$MUSL_TEXT"
+export BINARY_TEXT
+# shellcheck disable=SC2086
+run_installer --force-binary $BINARY_ARGS
+assert_eq "Alpine, the binary, libgcc is there: apk is not used" "$RC:$(pkg_calls):$(installed_binary)" "0::$MUSL_TEXT"
+# An older distribution than the glibc build runs on.
+printf '#!/bin/sh\necho "glibc 2.28"\n' > "$MOCK_BIN/getconf"
+reset_case debian
+BINARY_TEXT="$MUSL_TEXT"
+LIBC="musl"
+export BINARY_TEXT LIBC
+# shellcheck disable=SC2086
+run_installer --force-binary $BINARY_ARGS
+assert_eq "glibc 2.28: stops with the version it needs, nothing is installed" \
+    "$RC:$(installed_binary):$(grep -c 'ERROR.*glibc 2.29 or later on x86_64.*this one has 2.28' "$OUT")" "1:nothing:1"
+printf '#!/bin/sh\nexit 1\n' > "$MOCK_BIN/getconf"
+# Alpine on a processor there is no build for.
+cp "$MOCK_BIN/uname" "$WORK/uname"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$1" in -m) echo armv7l ;; *) echo Linux ;; esac\n' > "$MOCK_BIN/uname"
+reset_case alpine
+APK_ARCH="armv7"
+export APK_ARCH
+# shellcheck disable=SC2086
+run_installer $BINARY_ARGS
+assert_eq "Alpine on armv7: stops and says there is none, nothing is downloaded" \
+    "$RC:$(binary_downloads):$(grep -c 'ERROR.*There is no edamame_cli for this computer' "$OUT")" "1:0:1"
+cp "$WORK/uname" "$MOCK_BIN/uname"
+
+# Another program holds apt's lock on the package lists: the installer waits
+# and asks again. The wait itself is taken out of the copy.
+sed -e 's/^        sleep 5$/        :/' "$COPY" > "$WORK/no_wait.sh"
+cp "$MOCK_BIN/apt-get" "$WORK/apt-get"
+cat > "$MOCK_BIN/apt-get" <<'STAND_IN'
+#!/bin/sh
+printf 'apt-get %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+    "update -qq")
+        if [ "$(grep -c '^apt-get update -qq$' "$CALL_LOG")" -le "${LOCKED_TIMES:-0}" ]; then
+            echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1 (apt-get)" >&2
+            exit 100
+        fi
+        ;;
+    *" install "*)
+        printf '#!/bin/sh\necho packaged\n' > "$PKG_BIN/edamame_cli"
+        chmod +x "$PKG_BIN/edamame_cli"
+        ;;
+esac
+exit 0
+STAND_IN
+for _case in "3:4:0" "99:25:1"; do
+    reset_case ubuntu
+    LOCKED_TIMES="${_case%%:*}"
+    export LOCKED_TIMES
+    # shellcheck disable=SC2086
+    PATH="$RUN_PATH" "$RUN_SH" "$WORK/no_wait.sh" $BINARY_ARGS > "$OUT" 2>&1
+    RC=$?
+    assert_eq "the lists are locked $LOCKED_TIMES times: how often apt is asked, warnings, the package is installed" \
+        "$RC:$(grep -c '^apt-get update -qq$' "$CALL_LOG"):$(warn_count):$("$PKG_BIN/edamame_cli" 2>/dev/null)" "0:${_case#*:}:packaged"
+done
+unset LOCKED_TIMES
+cp "$WORK/apt-get" "$MOCK_BIN/apt-get"
 
 assert_eq "no case ran gpg" "$(grep -c '^gpg ' "$CALL_LOG")" "0"
 

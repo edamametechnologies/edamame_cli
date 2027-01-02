@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # The signing keys of the EDAMAME package repositories, on a host whose
+        # source an EDAMAME installer wrote.
+        sh /usr/share/edamame_cli/repository_keys.sh || true
+        ;;
+esac
+
+exit 0

@@ -1,7 +1,23 @@
 #!/bin/sh
 # EDAMAME CLI Installer
 # Usage: curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh | sh -s -- [OPTIONS]
-#
+
+# This script is piped to sh while it downloads. What it does is in one
+# function, edamame_install_main, which the last line calls: a copy that was
+# cut on its way does nothing. The shell reports a cut inside a function
+# itself; this trap reports a cut between two of them, which would otherwise
+# end without a word and with status 0.
+EDAMAME_INSTALL_STARTED="false"
+edamame_install_ended() {
+    _ended_status=$?
+    if [ "$EDAMAME_INSTALL_STARTED" != "true" ]; then
+        printf '%s\n' "[ERROR] This copy of the EDAMAME CLI installer is not complete (the download was cut). Nothing was installed or changed: run it again." >&2
+        exit 1
+    fi
+    exit "$_ended_status"
+}
+trap 'edamame_install_ended' EXIT
+
 # Options:
 #   --install-dir PATH   Binary install directory (default: /usr/local/bin on Unix, $HOME on Windows)
 #   --force-binary       Skip package managers, use binary download
@@ -157,6 +173,7 @@ version_lt() {
     [ "$smallest" = "$1" ] && [ "$1" != "$2" ]
 }
 
+# Status 1, with nothing printed, when no program is published for the pair.
 determine_linux_suffix() {
     local arch="$1"
     local libc="$2"
@@ -164,14 +181,124 @@ determine_linux_suffix() {
         x86_64)
             if [ "$libc" = "musl" ]; then echo "x86_64-unknown-linux-musl"
             else echo "x86_64-unknown-linux-gnu"; fi ;;
-        i686)      echo "i686-unknown-linux-gnu" ;;
+        i686)
+            [ "$libc" != "musl" ] || return 1
+            echo "i686-unknown-linux-gnu" ;;
         aarch64)
             if [ "$libc" = "musl" ]; then echo "aarch64-unknown-linux-musl"
             else echo "aarch64-unknown-linux-gnu"; fi ;;
         armv7|armv7l|armhf)
+            [ "$libc" != "musl" ] || return 1
             echo "armv7-unknown-linux-gnueabihf" ;;
-        *)  error "Unsupported Linux architecture: $arch" ;;
+        *)  return 1 ;;
     esac
+}
+
+compute_sha256() {
+    if [ ! -f "$1" ]; then
+        echo ""
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+        return 0
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+        return 0
+    elif command -v certutil >/dev/null 2>&1; then
+        certutil -hashfile "$1" SHA256 2>/dev/null | sed -n '2p' | tr -d '\r ' | tr 'A-F' 'a-f'
+        return 0
+    fi
+    echo ""
+    return 1
+}
+
+# get_asset_digest_from_json <json> <asset>: the sha256 GitHub reports for a
+# release asset in the releases API JSON, lowercase hex; returns 1 when the
+# JSON does not list the asset with a digest. POSIX awk only.
+get_asset_digest_from_json() {
+    if [ -z "$1" ] || [ -z "$2" ]; then
+        return 1
+    fi
+    # shellcheck disable=SC2020 # three characters, each to a newline
+    printf '%s\n' "$1" | tr ',{}' '\n\n\n' | awk -v asset="$2" '
+        function value(s) {
+            sub(/^[^:]*:[ \t]*"/, "", s)
+            sub(/".*$/, "", s)
+            return s
+        }
+        /^[ \t]*"name"[ \t]*:/ { in_asset = (value($0) == asset); next }
+        in_asset && /^[ \t]*"digest"[ \t]*:/ {
+            d = value($0)
+            sub(/^sha256:/, "", d)
+            if (length(d) == 64 && d ~ /^[0-9a-fA-F]+$/) {
+                print tolower(d)
+                found = 1
+            }
+            exit
+        }
+        END { exit !found }'
+}
+
+# release_digest <version> <asset>: prints the SHA-256 release v<version>
+# publishes for one of its files, in lowercase: from its SHA256SUMS (2.0.2 and
+# later), else the digest GitHub keeps for it. Status 1 when neither could be
+# read.
+release_digest() {
+    _sums=$(mktemp) || return 1
+    _digest=""
+    if (download_file "${REPO_BASE_URL}/releases/download/v$1/SHA256SUMS" "$_sums") >/dev/null 2>&1; then
+        _digest=$(awk -v n="$2" '
+            { name = $2; sub(/^\*/, "", name) }
+            name == n && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print tolower($1); exit }' "$_sums")
+    fi
+    if [ -z "$_digest" ]; then
+        if (download_file "https://api.github.com/repos/${REPO_BASE_URL#https://github.com/}/releases/tags/v$1" "$_sums") >/dev/null 2>&1; then
+            _digest=$(get_asset_digest_from_json "$(cat "$_sums")" "$2") || _digest=""
+        fi
+    fi
+    rm -f "$_sums"
+    [ -n "$_digest" ] && printf '%s\n' "$_digest"
+}
+
+# verify_release_download <version> <asset> <file>: stops the installer, and
+# removes the file, unless its SHA-256 is the one its release publishes.
+verify_release_download() {
+    _expected=$(release_digest "$1" "$2") || _expected=""
+    if [ -z "$_expected" ]; then
+        rm -f "$3"
+        error "Cannot verify $2 of v$1: neither the SHA256SUMS of the release nor GitHub gave its checksum. Not installing a download that cannot be checked; run the installer again in a few minutes."
+    fi
+    _actual=$(compute_sha256 "$3" | tr 'A-F' 'a-f' | tr -d ' ') || _actual=""
+    if [ -z "$_actual" ]; then
+        rm -f "$3"
+        error "Cannot compute the sha256 of $2 (no sha256sum, shasum or certutil): not installing an unverified file."
+    fi
+    if [ "$_actual" != "$_expected" ]; then
+        rm -f "$3"
+        error "Checksum verification failed for $2: the download's sha256 is $_actual, release v$1 publishes $_expected. Not installing it."
+    fi
+    info "Release checksum verified for $2"
+}
+
+# musl_program_can_start <file>: the musl build of edamame_cli is linked to
+# the musl library and to libgcc. On Alpine the first is there and the second
+# is added when it is missing; on another distribution there is neither, and
+# the program is not installed.
+musl_program_can_start() {
+    LC_ALL=C grep -q "/lib/ld-musl-" "$1" || return 0
+    if [ "${ID:-}" != "alpine" ]; then
+        rm -f "$1"
+        error "This edamame_cli needs a newer system: glibc 2.29 or later on x86_64, 2.35 or later on aarch64 (this one has ${GLIBC_VERSION:-an unknown version}). Nothing was installed."
+    fi
+    if [ -e "$MUSL_LIBGCC" ]; then
+        return 0
+    fi
+    info "Installing libgcc, which edamame_cli is linked to..."
+    if ! $SUDO apk add --no-cache libgcc < /dev/null; then
+        rm -f "$1"
+        error "edamame_cli needs libgcc, which could not be installed (apk add libgcc). Nothing was installed."
+    fi
 }
 
 # >>> EDAMAME package repositories (APT, APK) >>>
@@ -204,19 +331,22 @@ EDAMAME_APT_KEYRING_SHA256="1bc35d880bd117b431eb652fb5dc7b74b3f10e69b216d6128ec3
 # wrote and this one replaces. Empty until the repository changes its key.
 #
 # When the repository changes its signing key, in this order:
-#   1. The installers first. The embedded keyring holds the old and the new
-#      key, EDAMAME_APT_KEYRING_SHA256 is its digest, and the digest of the
+#   1. The installers and the packages first, long before the change. The
+#      embedded keyring holds the old and the new key,
+#      EDAMAME_APT_KEYRING_SHA256 is its digest, and the digest of the
 #      keyring it replaces is added here: a host an earlier copy set up gets
-#      the new keyring at its next run.
+#      the new keyring at its next run of an installer, and at the next
+#      upgrade of a package (the packages carry this block, see
+#      .github/scripts/repository_keys_file.sh).
 #   2. Then the repository is signed by both keys. apt accepts a release
 #      file signed by two keys when its keyring holds one of them, so every
 #      copy of the installer works during the overlap.
 #   3. Then by the new key alone. A copy older than step 1 finds that apt
 #      refuses the list it wrote, takes it back and installs the binary
 #      (edamame_apt_run).
-# For APK the index carries both signatures in one signature segment during
-# the overlap, each over the unsigned index, and the new key has a file name
-# of its own beside EDAMAME_APK_KEY: a signature names its key file.
+# For APK the new key has a file name of its own beside EDAMAME_APK_KEY
+# (EDAMAME_APK_NEXT_KEY), since a signature names its key file. The hosts hold
+# both files after step 1, and the index then moves to the new key at once.
 EDAMAME_APT_KEYRING_PREVIOUS_SHA256=""
 EDAMAME_APK_REPO_URL="https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main"
 EDAMAME_APK_KEY="/etc/apk/keys/edamame.rsa.pub"
@@ -224,6 +354,14 @@ EDAMAME_APK_REPOSITORIES="/etc/apk/repositories"
 # The same two values for the key file edamame_apk_key_bytes prints.
 EDAMAME_APK_KEY_SHA256="32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c"
 EDAMAME_APK_KEY_PREVIOUS_SHA256=""
+# The key file the APK repository changes to, and its SHA-256: written beside
+# the present one, ahead of the change. Both empty: there is none yet, and
+# nothing is written.
+EDAMAME_APK_NEXT_KEY=""
+EDAMAME_APK_NEXT_KEY_SHA256=""
+# How long, in seconds, an `apt-get update` waits for another program that
+# uses apt (the first start of a virtual machine, unattended-upgrades).
+EDAMAME_APT_LOCK_WAIT="120"
 # Run state: whether the last APT setup that returned 0 wrote the keyring or
 # the list (the caller then refreshes the package lists; "false" after every
 # other return), whether a repository already got
@@ -294,6 +432,12 @@ t0AVdXBXyTA9ph2f3sejCLItGRh9PTPFlIJfp3I7JxM7Cl2rWB2ddFK8fT4+n7hL
 UlRbTdmV3cBHQxSwEmcjgp0zElvPiFSIryTVEUO+i9c/A4Lo1VkG4AEzMessZB7g
 wLIJRcViGcZ7FurOUr40E1UCAwEAAQ==
 -----END PUBLIC KEY-----
+EDAMAME_EMBEDDED_KEY
+}
+
+# The APK signing key the repository changes to (EDAMAME_APK_NEXT_KEY).
+edamame_apk_next_key_bytes() {
+    cat <<'EDAMAME_EMBEDDED_KEY'
 EDAMAME_EMBEDDED_KEY
 }
 
@@ -724,13 +868,43 @@ edamame_apt_list_state() {
     echo "$_apt_state"
 }
 
+# Run `apt-get update` with the arguments given and return its status. When
+# another program uses apt it waits, EDAMAME_APT_LOCK_WAIT seconds at most:
+# DPkg::Lock::Timeout is about dpkg's lock, and an update that finds the lock
+# of the package lists taken fails at once. EDAMAME_APT_UPDATE_SAID is what
+# apt printed the last time it ran.
+edamame_apt_update() {
+    _apt_waited=0
+    while :; do
+        _apt_update_status=0
+        EDAMAME_APT_UPDATE_SAID=$(
+            LC_ALL=C
+            export LC_ALL
+            $SUDO apt-get update "$@" < /dev/null 2>&1
+        ) || _apt_update_status=$?
+        if [ "$_apt_update_status" -eq 0 ] || [ "$_apt_waited" -ge "$EDAMAME_APT_LOCK_WAIT" ]; then
+            return "$_apt_update_status"
+        fi
+        case "$EDAMAME_APT_UPDATE_SAID" in
+            *"Could not get lock "*) ;;
+            *) return "$_apt_update_status" ;;
+        esac
+        if [ "$_apt_waited" -eq 0 ]; then
+            info "Another program is using apt: waiting for it, $EDAMAME_APT_LOCK_WAIT seconds at most..."
+        fi
+        sleep 5
+        _apt_waited=$((_apt_waited + 5))
+    done
+}
+
 # Ask apt whether it accepts the EDAMAME source list: `apt-get update`
 # restricted to that list, which leaves the lists of the other sources as
 # they are. Status 0 when apt accepts the repository, and also when it cannot
 # reach it (no network leaves warnings and status 0). Another status, the one
 # apt-get gave, when apt refuses the repository, as it does when the keyring
 # cannot check the signature of the repository, and when apt could not run
-# the update at all, as while another package manager holds its lock.
+# the update at all, as while another package manager holds its lock for
+# longer than edamame_apt_update waits.
 # EDAMAME_APT_CHECK_SAID is then the first error apt printed, or empty: the
 # text of its first "E: " line that holds printable ASCII only (a line with
 # any other byte is passed over), cut at 200 bytes. apt runs in the C locale
@@ -740,16 +914,12 @@ edamame_apt_list_state() {
 # of the session is one the host does not have. Nothing else of what apt
 # prints is kept or shown.
 edamame_apt_check_list() {
-    _apt_check_out=$(
-        LC_ALL=C
-        export LC_ALL
-        $SUDO apt-get update \
-            -o Dir::Etc::sourcelist="$EDAMAME_APT_LIST" \
-            -o Dir::Etc::sourceparts=- \
-            -o APT::Get::List-Cleanup=0 < /dev/null 2>&1
-    ) && return 0
+    edamame_apt_update \
+        -o Dir::Etc::sourcelist="$EDAMAME_APT_LIST" \
+        -o Dir::Etc::sourceparts=- \
+        -o APT::Get::List-Cleanup=0 && return 0
     _apt_check_status=$?
-    EDAMAME_APT_CHECK_SAID=$(printf '%s\n' "$_apt_check_out" | LC_ALL=C grep -m 1 '^E: [ -~]*$' | cut -b 4-203) || EDAMAME_APT_CHECK_SAID=""
+    EDAMAME_APT_CHECK_SAID=$(printf '%s\n' "$EDAMAME_APT_UPDATE_SAID" | LC_ALL=C grep -m 1 '^E: [ -~]*$' | cut -b 4-203) || EDAMAME_APT_CHECK_SAID=""
     return "$_apt_check_status"
 }
 
@@ -928,8 +1098,24 @@ edamame_apk_repo_state() {
     echo "absent"
 }
 
+# Write the key the repository changes to beside the present one, under an
+# entry that is ours, when it is not there. A file that is there is left as it
+# is, and a failure is said and is no failure of the repository: apk goes on
+# with the present key.
+edamame_apk_settle_next_key() {
+    if [ -z "$EDAMAME_APK_NEXT_KEY" ] ||
+        [ "$(edamame_repo_key_state "$EDAMAME_APK_NEXT_KEY" "$EDAMAME_APK_NEXT_KEY_SHA256" "")" != "absent" ]; then
+        return 0
+    fi
+    if edamame_repo_key_settle edamame_apk_next_key_bytes "$EDAMAME_APK_NEXT_KEY" "$EDAMAME_APK_NEXT_KEY_SHA256" absent; then
+        info "Next signing key in place ($EDAMAME_APK_NEXT_KEY)"
+    else
+        edamame_apk_warn "EDAMAME APK repository: its next signing key is not in place: $EDAMAME_REPO_FAILURE"
+    fi
+}
+
 # <mode> is "setup" (make the repository usable, add it when it is nowhere)
-# or "repair" (only restore the key of an entry that is ours).
+# or "repair" (only restore the keys of an entry that is ours).
 edamame_apk_run() {
     EDAMAME_REPO_KEY_CREATED="false"
     _apk_repo_state=$(edamame_apk_repo_state)
@@ -1003,6 +1189,7 @@ edamame_apk_run() {
         fi
         info "Repository added ($EDAMAME_APK_REPOSITORIES)"
     fi
+    edamame_apk_settle_next_key
     return 0
 }
 
@@ -1024,6 +1211,11 @@ repair_edamame_apk_repository() {
 }
 #
 # <<< EDAMAME package repositories (APT, APK) <<<
+
+# All that this script does, up to the last line of the file, which calls it
+# (see edamame_install_ended). The lines keep the indentation they had.
+edamame_install_main() {
+EDAMAME_INSTALL_STARTED="true"
 
 # ── Parse arguments ──────────────────────────────────────────────
 
@@ -1118,13 +1310,18 @@ fi
 
 ARTIFACT_EXT=""
 case "$PLATFORM" in
-    linux)   SUFFIX=$(determine_linux_suffix "$LINUX_ARCH_NORMALIZED" "$LINUX_LIBC_FLAVOR") ;;
+    # Empty: no program is published for this computer. The download below
+    # says so, after the package managers had their turn.
+    linux)   SUFFIX=$(determine_linux_suffix "$LINUX_ARCH_NORMALIZED" "$LINUX_LIBC_FLAVOR") || SUFFIX="" ;;
     macos)   SUFFIX="universal-apple-darwin" ;;
     windows) SUFFIX="x86_64-pc-windows-msvc"; ARTIFACT_EXT=".exe" ;;
 esac
 
 TARGET_NAME="edamame_cli${ARTIFACT_EXT}"
 TARGET_PATH="$INSTALL_DIR/$TARGET_NAME"
+# Where the APT and the APK package put the program, and Alpine its libgcc.
+PACKAGED_BIN="/usr/bin/edamame_cli"
+MUSL_LIBGCC="/usr/lib/libgcc_s.so.1"
 
 # ── APT / APK package path (Linux, non-forced) ──────────────────
 
@@ -1159,12 +1356,15 @@ if [ "$PLATFORM" = "linux" ] && [ "$CONFIG_FORCE_BINARY" != "true" ]; then
                     # A refresh that fails (another source of the host that
                     # is broken, no network) does not end the installer: the
                     # package is tried all the same.
-                    $SUDO apt-get update -qq < /dev/null || warn "apt-get update failed (status $?); trying the package all the same"
+                    if ! edamame_apt_update -qq; then
+                        warn "apt-get update failed; trying the package all the same"
+                        printf '%s\n' "$EDAMAME_APT_UPDATE_SAID" | tail -n 5
+                    fi
                     # A package install that fails falls back to the binary.
                     # The repository stays: when this run added it,
                     # `apt-get update` accepted it with its signing key; when
                     # it was there before, it is left as it was.
-                    $SUDO apt-get install -y edamame-cli < /dev/null && pkg_installed="true"
+                    $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y edamame-cli < /dev/null && pkg_installed="true"
                 fi
             fi
             ;;
@@ -1207,6 +1407,12 @@ if [ "$pkg_installed" != "true" ]; then
     if [ -z "$VERSION" ]; then
         error "Could not determine the latest edamame_cli release (${REPO_BASE_URL}/releases/latest and the GitHub API did not answer). Pass --version <VERSION> to install a specific release; the list is at ${REPO_BASE_URL}/releases"
     fi
+    if [ -z "$SUFFIX" ]; then
+        if [ "$LINUX_LIBC_FLAVOR" = "musl" ]; then
+            error "There is no edamame_cli for this computer: the build for Alpine (musl) exists for x86_64 and aarch64, and this one is $LINUX_ARCH_NORMALIZED. Nothing was installed."
+        fi
+        error "There is no edamame_cli for this computer: unsupported Linux architecture $LINUX_ARCH_NORMALIZED. Nothing was installed."
+    fi
     ARTIFACT_NAME="edamame_cli-${VERSION}-${SUFFIX}${ARTIFACT_EXT}"
     ARTIFACT_URL="${REPO_BASE_URL}/releases/download/v${VERSION}/${ARTIFACT_NAME}"
     info "Downloading edamame_cli ${VERSION} (${SUFFIX})..."
@@ -1216,6 +1422,11 @@ if [ "$pkg_installed" != "true" ]; then
         # No fallback to an older release: that installed a CLI missing the RPC
         # methods current daemons serve, behind a warning.
         error "Failed to download edamame_cli ${VERSION} from ${ARTIFACT_URL}"
+    fi
+
+    verify_release_download "$VERSION" "$ARTIFACT_NAME" "$TMP_BIN"
+    if [ "$LINUX_LIBC_FLAVOR" = "musl" ]; then
+        musl_program_can_start "$TMP_BIN"
     fi
 
     if [ "$PLATFORM" != "windows" ]; then
@@ -1240,12 +1451,19 @@ fi
 
 # ── Verify ───────────────────────────────────────────────────────
 
-BIN_PATH=$(command -v edamame_cli 2>/dev/null || command -v edamame-cli 2>/dev/null || true)
-if [ -z "$BIN_PATH" ] && [ -f "$TARGET_PATH" ]; then
+# The program this run installed. Another copy that comes first on PATH is
+# named below and never started: this run did not check it, and it may run
+# as root.
+PATH_BIN=$(command -v edamame_cli 2>/dev/null || command -v edamame-cli 2>/dev/null || true)
+if [ "$pkg_installed" != "true" ]; then
     BIN_PATH="$TARGET_PATH"
+elif [ "$PLATFORM" = "linux" ] && [ -x "$PACKAGED_BIN" ]; then
+    BIN_PATH="$PACKAGED_BIN"
+else
+    BIN_PATH="$PATH_BIN"
 fi
 
-if [ -z "$BIN_PATH" ]; then
+if [ -z "$BIN_PATH" ] || [ ! -e "$BIN_PATH" ]; then
     error "edamame_cli not found after installation."
 fi
 
@@ -1253,10 +1471,14 @@ fi
 # run installed elsewhere (the binary install goes to /usr/local/bin) stays
 # when the package is installed, and a plain `edamame_cli` reaches it when
 # its directory comes first on PATH.
-PACKAGED_BIN="/usr/bin/edamame_cli"
-if [ "$PLATFORM" = "linux" ] && [ "$pkg_installed" = "true" ] && [ -x "$PACKAGED_BIN" ] && ! [ "$BIN_PATH" -ef "$PACKAGED_BIN" ]; then
-    warn "Another edamame_cli comes first on PATH: $BIN_PATH. The package installed $PACKAGED_BIN: remove the other copy, or put $(dirname "$PACKAGED_BIN") first on PATH."
+if [ "$PLATFORM" = "linux" ] && [ "$pkg_installed" = "true" ] && [ -n "$PATH_BIN" ] && ! [ "$PATH_BIN" -ef "$BIN_PATH" ]; then
+    warn "Another edamame_cli comes first on PATH: $PATH_BIN. The package installed $BIN_PATH: remove the other copy, or put $(dirname "$BIN_PATH") first on PATH."
 fi
 
 info "edamame_cli installed: $BIN_PATH"
-"$BIN_PATH" --version 2>/dev/null || true
+if ! "$BIN_PATH" --version; then
+    warn "$BIN_PATH is installed and does not start on this computer: the lines above say why."
+fi
+}
+
+{ edamame_install_main "$@"; }

@@ -131,6 +131,14 @@ edamame_cli rpc <METHOD> '[JSON_ARGS_ARRAY]'
 
 - `--pretty` - Format the JSON response with proper indentation and without escape characters
 
+### Who is answered
+
+`edamame_cli` talks to the EDAMAME service of the same computer. When that service is the daemon of EDAMAME Posture and runs as root (SYSTEM on Windows), it answers root and the administrators of the computer only, from version 2.4.3 on: run `sudo edamame_cli …`, or be a member of the `sudo`, `wheel` or `admin` group; on Windows, open the window with "Run as administrator". When the service is the EDAMAME Security app (macOS, Windows), it answers the account that runs the app, root, and on Windows an elevated administrator. Any other account can read the version and the score.
+
+### Usage statistics
+
+`edamame_cli` sends EDAMAME usage statistics (which features are used), and no crash reports. From version 2.4.3, `EDAMAME_USAGE_STATISTICS=off` in the environment turns them off for the command, whatever the command: `sudo EDAMAME_USAGE_STATISTICS=off edamame_cli rpc get_score`. It changes nothing in the service that answers: `edamame_cli rpc get_usage_and_crash_reports` shows what that service sends and who decided it, and `edamame_cli rpc set_analytics_enabled '[false]'` and `edamame_cli rpc set_crash_reports_enabled '[false]'` turn it off there.
+
 ## EDAMAME Ecosystem
 
 This CLI tool is part of the broader EDAMAME security ecosystem:

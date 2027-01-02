@@ -53,6 +53,7 @@ notices:
 	  --deb-source https://github.com/edamametechnologies/edamame_cli
 
 linux_publish: linux notices
+	bash .github/scripts/repository_keys_file.sh target/repository/repository_keys.sh
 	cargo deb
 
 linux: linux_release completions
