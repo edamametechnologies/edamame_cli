@@ -468,6 +468,11 @@ jobs:
       - name: Run tests
         id: tests
         env:
+          # A Windows library file holds 4 GB at most, and core's debug build
+          # passes it with debug information: rustc ends with an internal error
+          # in ar_archive_writer. Posture, core and the app build theirs so too.
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
